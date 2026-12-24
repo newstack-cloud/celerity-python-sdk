@@ -90,21 +90,87 @@ def capture_resource_links() -> dict[str, ResourceLink]:
     return links
 
 
+HANDLER_SCOPE_FILENAME = "__celerity_handler_scope__.json"
+"""Name of the per-handler resource scope file, bundled alongside the links.
+
+The links file describes every resource in the application, because one bundle
+serves every function. It is not a statement about any one handler, and reading
+it as one made a handler that uses nothing but its own config resolve the
+internal resources namespace and fail at cold start on ``Config namespace
+"resources" not registered``.
+
+This file says which of those resources each handler actually uses, keyed by
+handler id — the value that reaches the function as ``CELERITY_HANDLER_ID``.
+"""
+
+
+def capture_handler_scope() -> set[str] | None:
+    """The resources this handler uses, or ``None`` when that is not known.
+
+    ``None`` is not "nothing": it means a bundle built before this file existed,
+    or a handler with no entry in it, and the caller must then treat the whole
+    application as in scope — the behaviour that predates the file. Returning an
+    empty set for those cases would silently stop every handler initialising
+    anything at all.
+    """
+    handler_id = os.environ.get("CELERITY_HANDLER_ID")
+    if not handler_id:
+        return None
+
+    scope_path = _resolve_resource_links_path().parent / HANDLER_SCOPE_FILENAME
+    try:
+        raw = scope_path.read_text(encoding="utf-8")
+    except OSError:
+        # Absent by design on any bundle built before this file existed.
+        return None
+
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        logger.warning("handler scope file at %s is not valid JSON", scope_path)
+        return None
+
+    if not isinstance(parsed, dict):
+        return None
+
+    refs = parsed.get(handler_id)
+    if not isinstance(refs, list):
+        return None
+
+    return {str(ref) for ref in refs}
+
+
 def get_links_of_type(
     links: dict[str, ResourceLink],
     resource_type: str,
 ) -> dict[str, str]:
-    """Filter links to a specific type.
+    """Filter links to a specific type, narrowed to what this handler uses.
+
+    Every resource layer routes through here, so the scope is applied once
+    rather than in each of them. A handler the scope file knows nothing about
+    sees the whole application, as it did before the file existed.
 
     Returns:
         Dict mapping resource name to config key for the given type.
     """
-    return {name: link.config_key for name, link in links.items() if link.type == resource_type}
+    scope = capture_handler_scope()
+    return {
+        name: link.config_key
+        for name, link in links.items()
+        if link.type == resource_type and (scope is None or name in scope)
+    }
 
 
 def get_resource_types(links: dict[str, ResourceLink]) -> set[str]:
-    """Get the set of distinct resource types present in links."""
-    return {link.type for link in links.values()}
+    """The distinct resource types this handler uses.
+
+    Scoped for the same reason as :func:`get_links_of_type`, and it matters more
+    here: this decides which resource layers are loaded at all, so without the
+    scope a handler imports and installs a layer for every resource type present
+    anywhere in the application, then does nothing with it.
+    """
+    scope = capture_handler_scope()
+    return {link.type for name, link in links.items() if scope is None or name in scope}
 
 
 def detect_platform() -> Platform:

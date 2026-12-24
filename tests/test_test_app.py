@@ -136,7 +136,10 @@ class TestTestAppConsumer:
                 {"message_id": "1", "body": '{"orderId": "123"}', "source": "q"},
             ],
         )
-        result = await app.inject_consumer("orders-queue", event)
+        # The tag names the method, not just the consumer: one consumer can have
+        # several message handlers, and keying on the source alone registered
+        # them over each other.
+        result = await app.inject_consumer("orders-queue::handle", event)
         assert result.success is True
         await app.close()
 
@@ -151,8 +154,11 @@ class TestTestAppConsumer:
 class TestTestAppSchedule:
     async def test_inject_schedule(self) -> None:
         app = await TestApp.create(AppModule)
-        event = mock_schedule_event("rate(1 day)")
-        result = await app.inject_schedule("rate(1 day)", event)
+        # A schedule expression is not an identity — several methods can run on
+        # the same schedule — so a handler declared with one is keyed on its
+        # method name.
+        event = mock_schedule_event("cleanup")
+        result = await app.inject_schedule("cleanup", event)
         assert result.success is True
         await app.close()
 

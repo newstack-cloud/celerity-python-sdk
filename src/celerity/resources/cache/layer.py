@@ -14,7 +14,7 @@ from celerity.resources._common import (
 )
 from celerity.resources._tokens import default_token, resource_token
 from celerity.resources.cache.config import resolve_connection_config
-from celerity.resources.cache.credentials import resolve_cache_credentials
+from celerity.resources.cache.credentials import CacheCredentials, resolve_cache_credentials
 from celerity.resources.cache.providers.redis.client import (
     create_redis_cache_client,
 )
@@ -37,7 +37,7 @@ class CacheLayer(CelerityLayer):
 
     def __init__(self) -> None:
         self._initialized = False
-        self._client: CacheClient | None = None
+        self._clients: list[CacheClient] = []
 
     async def handle(self, context: Any, next_handler: Any) -> Any:
         if not self._initialized:
@@ -61,36 +61,71 @@ class CacheLayer(CelerityLayer):
         with contextlib.suppress(Exception):
             tracer = await container.resolve(TRACER_TOKEN)
 
-        # Resolve all resource name → key prefix mappings first.
-        key_prefixes: dict[str, str] = {}
-        for resource_name, config_key in cache_links.items():
-            key_prefix_raw = await resource_config.get(f"{config_key}_keyPrefix")
-            key_prefixes[resource_name] = key_prefix_raw or ""
-
-        # Create one shared Redis client with the full mapping.
-        first_config_key = next(iter(cache_links.values()))
-        connection_info, auth = await resolve_cache_credentials(resource_config, first_config_key)
         connection_config = resolve_connection_config(runtime_mode)
-        client = await create_redis_cache_client(
-            connection_info, auth, connection_config, tracer=tracer, key_prefixes=key_prefixes
-        )
-        self._client = client
 
-        for resource_name in cache_links:
-            cache_handle = client.cache(resource_name)
-            container.register_value(
-                resource_token("cache", resource_name),
-                cache_handle,
+        # A client per resource. Two linked caches are two managed caches: two
+        # endpoints, two sets of credentials and, where one is a cluster and the
+        # other is not, two kinds of client. Sharing one connection between them
+        # would send an application's writes to whichever was resolved first.
+        for resource_name, config_key in cache_links.items():
+            await self._init_resource(
+                container,
+                resource_name,
+                config_key,
+                resource_config,
+                connection_config,
+                tracer,
             )
 
         if len(cache_links) == 1:
             only_name = next(iter(cache_links))
-            only_token = resource_token("cache", only_name)
-            default = await container.resolve(only_token)
-            container.register_value(default_token("cache"), default)
+            container.register_value(
+                default_token("cache"),
+                await container.resolve(resource_token("cache", only_name)),
+            )
+            container.register_value(
+                default_token("cache-credentials"),
+                await container.resolve(resource_token("cache-credentials", only_name)),
+            )
 
         logger.debug("cache: registered %d cache resource(s)", len(cache_links))
 
+    async def _init_resource(
+        self,
+        container: Any,
+        resource_name: str,
+        config_key: str,
+        resource_config: Any,
+        connection_config: Any,
+        tracer: Any,
+    ) -> None:
+        connection_info, auth = await resolve_cache_credentials(resource_config, config_key)
+        key_prefix = await resource_config.get(f"{config_key}_keyPrefix") or ""
+
+        client = await create_redis_cache_client(
+            connection_info, auth, connection_config, tracer=tracer
+        )
+        self._clients.append(client)
+
+        container.register_value(
+            resource_token("cache", resource_name),
+            client.cache(resource_name, key_prefix),
+        )
+        # The same details the SDK connected with, for an application building
+        # its own client to reach what the portable contract leaves out.
+        container.register_value(
+            resource_token("cache-credentials", resource_name),
+            CacheCredentials(connection=connection_info, auth=auth),
+        )
+        logger.debug("cache: registered %s (configKey=%s)", resource_name, config_key)
+
     async def dispose(self) -> None:
-        if self._client:
-            await self._client.close()
+        """Close every connection this layer opened.
+
+        Each is closed even where an earlier one raised, so one cache that
+        cannot be reached does not leave the others connected.
+        """
+        for client in self._clients:
+            with contextlib.suppress(Exception):
+                await client.close()
+        self._clients.clear()

@@ -19,6 +19,7 @@ def create_queue_client(
     tracer: CelerityTracer | None = None,
     provider: Platform | None = None,
     resource_ids: dict[str, str] | None = None,
+    resource_regions: dict[str, str] | None = None,
 ) -> QueueClient:
     """Create a QueueClient for the detected platform.
 
@@ -42,7 +43,7 @@ def create_queue_client(
     resolved_provider = provider or detect_platform()
 
     if resolved_provider == "aws":
-        return _create_sqs_client(config, tracer, resource_ids)
+        return _create_sqs_client(config, tracer, resource_ids, resource_regions)
 
     if resolved_provider == "local":
         return _create_redis_client(tracer, resource_ids)
@@ -55,6 +56,7 @@ def _create_sqs_client(
     config: SQSQueueConfig | None,
     tracer: CelerityTracer | None,
     resource_ids: dict[str, str] | None,
+    resource_regions: dict[str, str] | None = None,
 ) -> QueueClient:
     import aioboto3
 
@@ -68,6 +70,7 @@ def _create_sqs_client(
         config=resolved_config,
         tracer=tracer,
         resource_ids=resource_ids,
+        resource_regions=resource_regions,
     )
 
 

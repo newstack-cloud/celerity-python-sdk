@@ -2,34 +2,54 @@
 
 from __future__ import annotations
 
+import pytest
+
+from celerity.resources.datastore.errors import DatastoreError
 from celerity.resources.datastore.providers.dynamodb.expressions import (
     ExpressionResult,
     build_filter_expression,
     build_key_condition_expression,
+    build_projection_expression,
+    build_update_expression,
+    build_write_condition,
+    exists_condition,
     merge_expressions,
 )
+from celerity.resources.datastore.providers.dynamodb.schema import Attribute, KeySchema
 from celerity.resources.datastore.types import (
+    UNREVISIONED,
     AndGroup,
     Condition,
     ConditionOperator,
-    KeyCondition,
+    Increment,
     OrGroup,
     RangeCondition,
     RangeOperator,
+    Remove,
+    Set,
+    new_revision,
 )
+
+# The key attribute names come from the table rather than from the caller, so
+# every case here reads against a schema the way the provider does.
+USER_KEYS = KeySchema(partition=Attribute("userId"), sort=Attribute("sk"))
+PK_KEYS = KeySchema(partition=Attribute("pk"), sort=Attribute("sk"))
+NUMERIC_SORT = KeySchema(partition=Attribute("pk"), sort=Attribute("sk", "N"))
+TITLE_KEYS = KeySchema(partition=Attribute("userId"), sort=Attribute("title"))
 
 
 class TestBuildKeyConditionExpression:
     def test_key_only(self) -> None:
-        result = build_key_condition_expression(KeyCondition("userId", "user-1"))
+        result = build_key_condition_expression(USER_KEYS, "user-1")
         assert result.expression == "#k0 = :k0"
         assert result.attribute_names == {"#k0": "userId"}
         assert result.attribute_values == {":k0": "user-1"}
 
     def test_key_and_range_eq(self) -> None:
         result = build_key_condition_expression(
-            KeyCondition("userId", "user-1"),
-            RangeCondition("sk", RangeOperator.EQ, "profile"),
+            USER_KEYS,
+            "user-1",
+            RangeCondition(RangeOperator.EQ, "profile"),
         )
         assert result.expression == "#k0 = :k0 AND #k1 = :k1"
         assert result.attribute_names == {"#k0": "userId", "#k1": "sk"}
@@ -37,37 +57,42 @@ class TestBuildKeyConditionExpression:
 
     def test_key_and_range_lt(self) -> None:
         result = build_key_condition_expression(
-            KeyCondition("pk", "x"),
-            RangeCondition("sk", RangeOperator.LT, 100),
+            NUMERIC_SORT,
+            "x",
+            RangeCondition(RangeOperator.LT, 100),
         )
         assert "#k1 < :k1" in result.expression
 
     def test_key_and_range_le(self) -> None:
         result = build_key_condition_expression(
-            KeyCondition("pk", "x"),
-            RangeCondition("sk", RangeOperator.LE, 100),
+            NUMERIC_SORT,
+            "x",
+            RangeCondition(RangeOperator.LE, 100),
         )
         assert "#k1 <= :k1" in result.expression
 
     def test_key_and_range_gt(self) -> None:
         result = build_key_condition_expression(
-            KeyCondition("pk", "x"),
-            RangeCondition("sk", RangeOperator.GT, 50),
+            NUMERIC_SORT,
+            "x",
+            RangeCondition(RangeOperator.GT, 50),
         )
         assert "#k1 > :k1" in result.expression
 
     def test_key_and_range_ge(self) -> None:
         result = build_key_condition_expression(
-            KeyCondition("pk", "x"),
-            RangeCondition("sk", RangeOperator.GE, "2024-01"),
+            PK_KEYS,
+            "x",
+            RangeCondition(RangeOperator.GE, "2024-01"),
         )
         assert "#k1 >= :k1" in result.expression
         assert result.attribute_values[":k1"] == "2024-01"
 
     def test_key_and_range_between(self) -> None:
         result = build_key_condition_expression(
-            KeyCondition("userId", "user-1"),
-            RangeCondition("sk", RangeOperator.BETWEEN, "a", "z"),
+            USER_KEYS,
+            "user-1",
+            RangeCondition(RangeOperator.BETWEEN, "a", "z"),
         )
         assert result.expression == "#k0 = :k0 AND #k1 BETWEEN :k1a AND :k1b"
         assert result.attribute_values[":k1a"] == "a"
@@ -75,8 +100,9 @@ class TestBuildKeyConditionExpression:
 
     def test_key_and_range_starts_with(self) -> None:
         result = build_key_condition_expression(
-            KeyCondition("userId", "user-1"),
-            RangeCondition("title", RangeOperator.STARTS_WITH, "Hello"),
+            TITLE_KEYS,
+            "user-1",
+            RangeCondition(RangeOperator.STARTS_WITH, "Hello"),
         )
         assert result.expression == "#k0 = :k0 AND begins_with(#k1, :k1)"
         assert result.attribute_names["#k1"] == "title"
@@ -131,6 +157,12 @@ class TestBuildFilterExpression:
         result = build_filter_expression(Condition("email", ConditionOperator.EXISTS))
         assert result.expression == "attribute_exists(#f0)"
         assert result.attribute_names == {"#f0": "email"}
+        assert result.attribute_values == {}
+
+    def test_not_exists(self) -> None:
+        result = build_filter_expression(Condition("deleted_at", ConditionOperator.NOT_EXISTS))
+        assert result.expression == "attribute_not_exists(#f0)"
+        assert result.attribute_names == {"#f0": "deleted_at"}
         assert result.attribute_values == {}
 
 
@@ -297,3 +329,111 @@ class TestMergeExpressions:
         assert result.expression == "#k0 = :k0 AND #f0 = :f0"
         assert result.attribute_names == {"#k0": "userId", "#f0": "status"}
         assert result.attribute_values == {":k0": "user-1", ":f0": "active"}
+
+
+class TestKeyConditionAgainstTheSchema:
+    def test_a_range_condition_on_a_key_with_no_sort_is_refused(self) -> None:
+        # DynamoDB's own answer names the attribute rather than the mistake.
+        with pytest.raises(DatastoreError):
+            build_key_condition_expression(
+                KeySchema(partition=Attribute("pk")),
+                "x",
+                RangeCondition(RangeOperator.EQ, "y"),
+                "orders",
+            )
+
+    def test_a_key_value_is_sent_as_the_type_the_table_declared(self) -> None:
+        result = build_key_condition_expression(
+            KeySchema(partition=Attribute("accountId", "N")),
+            "42",
+        )
+        assert result.attribute_values == {":k0": 42}
+
+    def test_a_prefix_stays_a_string_whatever_the_key_was_declared_as(self) -> None:
+        # A prefix of a number has no meaning in sort order.
+        result = build_key_condition_expression(
+            NUMERIC_SORT,
+            "x",
+            RangeCondition(RangeOperator.STARTS_WITH, "2024"),
+        )
+        assert result.attribute_values[":k1"] == "2024"
+
+
+class TestBuildProjectionExpression:
+    def test_every_field_goes_through_a_placeholder(self) -> None:
+        # So that a field named after a reserved word is still addressable.
+        result = build_projection_expression(["status", "size"])
+        assert result.expression == "#p0, #p1"
+        assert result.attribute_names == {"#p0": "status", "#p1": "size"}
+
+
+class TestBuildWriteCondition:
+    def test_absent_for_a_write_carrying_no_preconditions(self) -> None:
+        assert build_write_condition() is None
+
+    def test_requires_the_stored_revision(self) -> None:
+        result = build_write_condition(if_unchanged=new_revision("r-1"))
+        assert result is not None
+        assert result.expression == "(#rev = :rev)"
+        assert result.attribute_names == {"#rev": "_celerity_rev"}
+        assert result.attribute_values == {":rev": "r-1"}
+
+    def test_requires_the_absence_of_a_revision_for_unrevisioned(self) -> None:
+        # Native on DynamoDB, which is what makes read-modify-write correct on
+        # legacy items with no migration and no back-fill.
+        result = build_write_condition(if_unchanged=UNREVISIONED)
+        assert result is not None
+        assert result.expression == "(attribute_not_exists(#rev))"
+        assert result.attribute_values == {}
+
+    def test_combines_a_condition_with_if_unchanged(self) -> None:
+        result = build_write_condition(
+            if_unchanged=new_revision("r-1"),
+            condition=Condition("status", ConditionOperator.EQ, "paid"),
+        )
+        assert result is not None
+        assert result.expression == "(#f0 = :f0) AND (#rev = :rev)"
+
+    def test_puts_the_providers_own_precondition_first(self) -> None:
+        result = build_write_condition(
+            condition=Condition("status", ConditionOperator.EQ, "paid"),
+            extra=exists_condition(KeySchema(partition=Attribute("pk"))),
+        )
+        assert result is not None
+        assert result.expression == "(attribute_exists(#ex0)) AND (#f0 = :f0)"
+
+
+class TestBuildUpdateExpression:
+    def test_stamps_a_revision_alongside_the_mutations(self) -> None:
+        result = build_update_expression([Set(["status"], "shipped")], "r-2", "orders")
+        assert result.expression == "SET #urev = :urev, #u0_0 = :u0"
+        assert result.attribute_values == {":urev": "r-2", ":u0": "shipped"}
+
+    def test_treats_a_missing_field_as_zero_on_an_increment(self) -> None:
+        # Which is what makes this a counter rather than a read-then-add.
+        result = build_update_expression([Increment(["attempts"], -1)], "r-2", "orders")
+        assert result.expression == ("SET #urev = :urev, #u0_0 = if_not_exists(#u0_0, :uz0) + :u0")
+        assert result.attribute_values[":u0"] == -1
+        assert result.attribute_values[":uz0"] == 0
+
+    def test_puts_removals_in_their_own_clause(self) -> None:
+        result = build_update_expression(
+            [Set(["status"], "x"), Remove(["holdReason"])],
+            "r-2",
+            "orders",
+        )
+        assert result.expression == "SET #urev = :urev, #u0_0 = :u0 REMOVE #u1_0"
+
+    def test_addresses_a_nested_field_one_placeholder_per_segment(self) -> None:
+        result = build_update_expression([Set(["address", "city"], "Leeds")], "r-2", "orders")
+        assert "#u0_0.#u0_1 = :u0" in result.expression
+        assert result.attribute_names["#u0_0"] == "address"
+        assert result.attribute_names["#u0_1"] == "city"
+
+    def test_refuses_a_path_with_no_segments(self) -> None:
+        with pytest.raises(DatastoreError):
+            build_update_expression([Remove([])], "r-2", "orders")
+
+    def test_refuses_an_empty_segment(self) -> None:
+        with pytest.raises(DatastoreError):
+            build_update_expression([Set(["address", ""], "x")], "r-2", "orders")

@@ -307,6 +307,35 @@ class TestSerialization:
         ann = cons["annotations"]
         assert ann.get("celerity.handler.consumer.route") == "order.created"
 
+    # The tag is the key the SDK registers a class handler under, and the only
+    # route from a consumer or schedule event to the method that handles it: the
+    # event names a queue or a rule, never a method. A deploy target stamps it on
+    # the function, so when it is missing the function deploys, the event arrives
+    # and nothing runs.
+    def test_schedule_handler_carries_its_registry_tag(self) -> None:
+        d = self._manifest_dict()
+        sched = _find_handler(d["handlers"], "cleanup", handler_type="schedule")
+        assert sched is not None
+        # Declared with an expression rather than a source, so the method name is
+        # the whole key.
+        assert sched["annotations"]["celerity.handler.tag"] == "cleanup"
+
+    def test_consumer_handler_carries_its_registry_tag(self) -> None:
+        d = self._manifest_dict()
+        cons = _find_handler(d["handlers"], "handle", handler_type="consumer")
+        assert cons is not None
+        assert cons["annotations"]["celerity.handler.tag"] == "orders-queue::handle"
+
+    # The route is the payload value the runtime routes on within a consumer, so
+    # it names no method and cannot serve as the key.
+    def test_consumer_route_does_not_become_the_tag(self) -> None:
+        d = self._manifest_dict()
+        cons = _find_handler(d["handlers"], "on_created")
+        assert cons is not None
+        ann = cons["annotations"]
+        assert ann["celerity.handler.tag"].endswith("::on_created")
+        assert ann["celerity.handler.tag"] != ann["celerity.handler.consumer.route"]
+
     def test_guard_handler_entry(self) -> None:
         d = self._manifest_dict()
         assert len(d["guardHandlers"]) >= 1

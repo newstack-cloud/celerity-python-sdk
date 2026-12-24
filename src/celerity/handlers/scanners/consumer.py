@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
+from celerity.handlers.handler_tag import compose_handler_tag
 from celerity.handlers.param_extractor import extract_param_metadata
 from celerity.handlers.scanners._utils import (
     collect_custom_metadata,
@@ -49,8 +50,11 @@ async def scan_consumer_handlers(
                 if handler_meta is None:
                     continue
 
-                route = handler_meta.get("route", "")
-                handler_tag = f"{source}:{route}" if route else source
+                # The route is the payload value the runtime routes on, not a
+                # registry key: two methods on one consumer routing on different
+                # values are still two methods, and a consumer with no routing at
+                # all would otherwise register them all under the bare source.
+                handler_tag = compose_handler_tag(source, method_name)
 
                 logger.debug(
                     "scan: tag=%s (%s.%s)", handler_tag, controller_class.__name__, method_name

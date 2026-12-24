@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING
 
 from celerity.bootstrap.runtime_entry import RuntimeBootstrapResult, bootstrap_for_runtime
 from celerity.types.container import ValueProvider
+from celerity.types.websocket import WEBSOCKET_SENDER_TOKEN
 
 if TYPE_CHECKING:
     from celerity_runtime_sdk import (
@@ -218,7 +219,20 @@ def _register_websocket_sender(
     app: CoreRuntimeApplication,
     result: RuntimeBootstrapResult,
 ) -> None:
-    """Register the runtime WebSocket sender in the DI container."""
+    """Register the runtime WebSocket sender in the DI container.
+
+    The registry is registered alongside it for an application that wants the
+    runtime's own surface, but a handler should reach for the sender: it takes
+    the message in the form the application already has it, generates a message
+    id where one is not given, and is the same interface a serverless adapter
+    provides.
+    """
+    from celerity.handlers.websocket_sender import RuntimeWebSocketSender
+
     ws_registry = app.websocket_registry()
     result.container.register("WebSocketRegistry", ValueProvider(use_value=ws_registry))
-    logger.debug("registered WebSocketRegistry in DI container")
+    result.container.register(
+        WEBSOCKET_SENDER_TOKEN,
+        ValueProvider(use_value=RuntimeWebSocketSender(ws_registry)),
+    )
+    logger.debug("registered the websocket sender and registry in the DI container")

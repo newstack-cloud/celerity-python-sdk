@@ -19,8 +19,13 @@ from celerity.resources.cache.providers.redis.cluster import (
     group_by_slot,
     hash_slot,
 )
+from celerity.resources.cache.providers.redis.transaction import (
+    PipelineTransaction,
+    RecordingTransaction,
+)
 from celerity.resources.cache.types import (
     Cache,
+    CacheTransaction,
     SetOptions,
     SortedSetMember,
     TransactionResult,
@@ -633,17 +638,67 @@ class RedisCache(Cache):
             {"cache.key": key},
         )
 
+    async def sorted_set_count_by_score(
+        self,
+        key: str,
+        min_score: float | str,
+        max_score: float | str,
+    ) -> int:
+        return await self._traced(
+            "celerity.cache.sorted_set_count_by_score",
+            lambda: self._call(self._client.zcount, self._prefix_key(key), min_score, max_score),
+            {"cache.key": key},
+        )
+
+    async def sorted_set_remove_by_rank(self, key: str, start: int, stop: int) -> int:
+        return await self._traced(
+            "celerity.cache.sorted_set_remove_by_rank",
+            lambda: self._call(self._client.zremrangebyrank, self._prefix_key(key), start, stop),
+            {"cache.key": key},
+        )
+
+    async def sorted_set_remove_by_score(
+        self,
+        key: str,
+        min_score: float | str,
+        max_score: float | str,
+    ) -> int:
+        return await self._traced(
+            "celerity.cache.sorted_set_remove_by_score",
+            lambda: self._call(
+                self._client.zremrangebyscore, self._prefix_key(key), min_score, max_score
+            ),
+            {"cache.key": key},
+        )
+
     # -- Transactions ------------------------------------------------------
 
-    async def transaction(self, fn: Any) -> TransactionResult:
+    async def transaction(
+        self,
+        fn: Callable[[CacheTransaction], Any],
+    ) -> TransactionResult:
+        """Apply a group of writes as one.
+
+        Queued twice rather than once: the callback is run first against a
+        recorder that only collects the keys, so that keys on different hash
+        slots can be refused before anything is sent, and then again against the
+        real pipeline.  Running it once and checking as commands were queued
+        would have the first command already in the pipeline by the time the
+        second was found to be on another slot.
+        """
+        if self._cluster_mode:
+            recorder = RecordingTransaction(self._prefix_key)
+            fn(recorder)
+            assert_same_slot(recorder.keys)
+
         async def _transaction() -> TransactionResult:
             try:
                 pipe = self._client.pipeline(transaction=True)
-                watched_keys = fn(pipe)
-                if watched_keys and self._cluster_mode:
-                    prefixed = self._prefix_key_list(watched_keys)
-                    assert_same_slot(prefixed)
-                results = await pipe.execute()
+                builder = PipelineTransaction(pipe, self._prefix_key)
+                fn(builder)
+                if builder.queued == 0:
+                    return TransactionResult(results=[])
+                results = await pipe.execute(raise_on_error=False)
                 return TransactionResult(results=list(results))
             except RedisError as exc:
                 raise CacheError(str(exc), cause=exc) from exc

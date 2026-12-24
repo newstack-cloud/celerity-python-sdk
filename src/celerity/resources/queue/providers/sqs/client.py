@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from contextlib import AsyncExitStack
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from celerity.resources.queue.errors import QueueError
@@ -12,6 +13,7 @@ from celerity.resources.queue.types import (
     BatchSendFailure,
     BatchSendResult,
     BatchSendSuccess,
+    BatchSendUnsent,
     Queue,
     QueueClient,
     SendMessageOptions,
@@ -41,41 +43,58 @@ class SQSQueueClient(QueueClient):
         config: SQSQueueConfig,
         tracer: CelerityTracer | None = None,
         resource_ids: dict[str, str] | None = None,
+        resource_regions: dict[str, str] | None = None,
     ) -> None:
         self._session = session
         self._config = config
         self._tracer = tracer
         self._resource_ids = resource_ids or {}
+        self._resource_regions = resource_regions or {}
         self._exit_stack = AsyncExitStack()
-        self._client: SQSClient | None = None
+        # One client per region, keyed by it, with the empty string standing for
+        # the application's own. A single client was enough while every resource
+        # was one the deployment created for this application, since those are
+        # all in its region. A resource the blueprint declares as external may
+        # be anywhere, and a service routes a request by the region the client
+        # was built for.
+        self._clients: dict[str, SQSClient] = {}
 
-    async def _ensure_client(self) -> SQSClient:
-        """Lazily create the SQS client on first use."""
-        if self._client is None:
+    async def _ensure_client(self, region: str = "") -> SQSClient:
+        """Lazily create the SQS client for a region on first use.
+
+        An empty region is the application's own, which is what the
+        deployment records for everything it created for this application.
+        """
+        client = self._clients.get(region)
+        if client is None:
             kwargs: dict[str, Any] = {}
-            if self._config.region:
-                kwargs["region_name"] = self._config.region
+            # The recorded region where there is one, and the captured
+            # configuration's otherwise, which is the application's own.
+            if region or self._config.region:
+                kwargs["region_name"] = region or self._config.region
             if self._config.endpoint_url:
                 kwargs["endpoint_url"] = self._config.endpoint_url
             if self._config.credentials:
                 kwargs["aws_access_key_id"] = self._config.credentials.access_key_id
                 kwargs["aws_secret_access_key"] = self._config.credentials.secret_access_key
-            self._client = await self._exit_stack.enter_async_context(
+            client = await self._exit_stack.enter_async_context(
                 self._session.client("sqs", **kwargs)
             )
+            self._clients[region] = client
             logger.debug(
                 "created SQS client region=%s endpoint=%s",
-                self._config.region,
+                region or self._config.region,
                 self._config.endpoint_url,
             )
-        return self._client
+        return client
 
     def queue(self, name: str) -> Queue:
         queue_url = self._resource_ids.get(name, "")
         if not queue_url:
             raise QueueError(f"No queue URL configured for resource {name!r}")
+        region = self._resource_regions.get(name, "")
         return SQSQueue(
-            client_provider=self._ensure_client,
+            client_provider=partial(self._ensure_client, region),
             queue_url=queue_url,
             tracer=self._tracer,
         )
@@ -83,7 +102,7 @@ class SQSQueueClient(QueueClient):
     async def close(self) -> None:
         """Close the underlying client session."""
         await self._exit_stack.aclose()
-        self._client = None
+        self._clients.clear()
 
 
 class SQSQueue(Queue):
@@ -179,7 +198,8 @@ class SQSQueue(Queue):
         # Auto-chunk into groups of 10 (SQS batch limit).
         for i in range(0, len(entries), _SQS_BATCH_LIMIT):
             chunk = entries[i : i + _SQS_BATCH_LIMIT]
-            sqs_entries = [_build_batch_entry(e) for e in chunk]
+
+            sqs_entries = [_build_batch_entry(e, n) for n, e in enumerate(chunk)]
 
             try:
                 response = await client.send_message_batch(
@@ -187,16 +207,28 @@ class SQSQueue(Queue):
                     Entries=sqs_entries,  # type: ignore[arg-type]
                 )
             except Exception as exc:
-                raise QueueError(f"SQS send_message_batch failed: {exc}", cause=exc) from exc
+                # The chunks before this one were sent. Reporting only a
+                # failure would have the caller send them again, so the entries
+                # this request carried and every one the batch has not reached
+                # are reported as unsent and the ones that went are kept.
+                error = QueueError(f"SQS send_message_batch failed: {exc}", cause=exc)
+                return BatchSendResult(
+                    successful=all_successful,
+                    failed=all_failed,
+                    unsent=[BatchSendUnsent(id=e.id, error=error) for e in entries[i:]],
+                )
 
             for success in response.get("Successful", []):
                 all_successful.append(
-                    BatchSendSuccess(id=success["Id"], message_id=success["MessageId"])
+                    BatchSendSuccess(
+                        id=chunk[int(success["Id"])].id,
+                        message_id=success["MessageId"],
+                    )
                 )
             for failure in response.get("Failed", []):
                 all_failed.append(
                     BatchSendFailure(
-                        id=failure["Id"],
+                        id=chunk[int(failure["Id"])].id,
                         code=failure["Code"],
                         message=failure.get("Message", ""),
                         sender_fault=failure.get("SenderFault", False),
@@ -213,10 +245,17 @@ def _build_message_attributes(
     return {key: {"DataType": "String", "StringValue": value} for key, value in attributes.items()}
 
 
-def _build_batch_entry(entry: BatchSendEntry) -> dict[str, Any]:
-    """Convert a BatchSendEntry to an SQS SendMessageBatchRequestEntry."""
+def _build_batch_entry(entry: BatchSendEntry, index: int) -> dict[str, Any]:
+    """Convert a BatchSendEntry to an SQS SendMessageBatchRequestEntry.
+
+    Addressed by its position in the chunk rather than by the id the
+    caller gave it: SQS holds the ids of one request to a narrow
+    alphabet and requires them to be unique, neither of which a caller
+    naming its own entries can be held to. The position is only a wire
+    address — the caller's id is what the result carries back.
+    """
     item: dict[str, Any] = {
-        "Id": entry.id,
+        "Id": str(index),
         "MessageBody": serialise_body(entry.body),
     }
     if entry.group_id is not None:

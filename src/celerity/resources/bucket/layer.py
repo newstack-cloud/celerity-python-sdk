@@ -6,7 +6,11 @@ import contextlib
 import logging
 from typing import TYPE_CHECKING, Any
 
-from celerity.config.service import CONFIG_SERVICE_TOKEN, RESOURCE_CONFIG_NAMESPACE
+from celerity.config.service import (
+    CONFIG_SERVICE_TOKEN,
+    REGION_SUFFIX,
+    RESOURCE_CONFIG_NAMESPACE,
+)
 from celerity.resources._common import capture_resource_links, get_links_of_type
 from celerity.resources._tokens import default_token, resource_token
 from celerity.resources.bucket.factory import create_object_storage
@@ -53,12 +57,23 @@ class ObjectStorageLayer(CelerityLayer):
 
         # Resolve all resource name → physical ID mappings first.
         resource_ids: dict[str, str] = {}
+        resource_regions: dict[str, str] = {}
         for resource_name, config_key in bucket_links.items():
             physical_id = await resource_config.get(config_key)
             resource_ids[resource_name] = physical_id or resource_name
+            # Absent for a resource this deployment created, which is in the
+            # application's own region. Recorded for one the blueprint declares
+            # as external, which may be elsewhere.
+            region = await resource_config.get(f"{config_key}{REGION_SUFFIX}")
+            if region:
+                resource_regions[resource_name] = region
 
         # One shared ObjectStorage client with the full mapping.
-        storage = create_object_storage(tracer=tracer, resource_ids=resource_ids)
+        storage = create_object_storage(
+            tracer=tracer,
+            resource_ids=resource_ids,
+            resource_regions=resource_regions,
+        )
         self._storages.append(storage)
 
         for resource_name in bucket_links:

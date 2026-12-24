@@ -31,6 +31,8 @@ from celerity.metadata.keys import (
 )
 from celerity.types.module import GuardDefinition
 
+from .resource_refs import build_resource_ref_resolver
+
 logger = logging.getLogger("celerity.cli")
 
 
@@ -76,6 +78,7 @@ class ScannedGuardHandler:
     class_name: str | None = None
     export_name: str | None = None
     custom_metadata: dict[str, Any] = field(default_factory=dict)
+    resource_refs: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -122,6 +125,10 @@ def build_scanned_module(root_module: type) -> ScannedModule:
     guard_handlers: list[ScannedGuardHandler] = []
     providers: list[ScannedProvider] = []
     seen_tokens: set[Any] = set()
+    # Resource refs are resolved after the walk, once every provider edge is
+    # known, so the classes are kept alongside their scanned entries.
+    handler_classes: list[tuple[ScannedClassHandler, type]] = []
+    guard_classes: list[tuple[ScannedGuardHandler, type]] = []
 
     for node in graph.values():
         for provider in node.providers:
@@ -131,6 +138,7 @@ def build_scanned_module(root_module: type) -> ScannedModule:
             scanned = _scan_controller_class(controller_class)
             if scanned:
                 class_handlers.append(scanned)
+                handler_classes.append((scanned, controller_class))
             _scan_class_provider(controller_class, providers, seen_tokens)
 
         for guard in node.guards:
@@ -138,6 +146,7 @@ def build_scanned_module(root_module: type) -> ScannedModule:
                 scanned_guard = _scan_guard_class(guard)
                 if scanned_guard:
                     guard_handlers.append(scanned_guard)
+                    guard_classes.append((scanned_guard, guard))
                 _scan_class_provider(guard, providers, seen_tokens)
             elif isinstance(guard, GuardDefinition):
                 guard_handlers.append(
@@ -158,6 +167,29 @@ def build_scanned_module(root_module: type) -> ScannedModule:
                     id=fn_handler.id,
                 )
             )
+
+    resolve_resource_refs = build_resource_ref_resolver(providers)
+    for scanned_handler, controller_class in handler_classes:
+        scanned_handler.class_resource_refs = list(
+            dict.fromkeys(
+                [
+                    *scanned_handler.class_resource_refs,
+                    *resolve_resource_refs(controller_class),
+                ]
+            )
+        )
+    for scanned_guard, guard_class in guard_classes:
+        # A guard is deployed as its own handler, so it needs the same resource
+        # wiring as a controller method: a guard reading a datastore to
+        # authorise a request has to be granted that datastore.
+        scanned_guard.resource_refs = list(
+            dict.fromkeys(
+                [
+                    *(get_metadata(guard_class, USE_RESOURCE) or []),
+                    *resolve_resource_refs(guard_class),
+                ]
+            )
+        )
 
     logger.debug(
         "scanned: %d class handlers, %d function handlers, %d guards, %d providers",

@@ -41,8 +41,10 @@ _DATASTORE_ASYNC_METHODS = [
     "get_item",
     "put_item",
     "delete_item",
+    "update_item",
     "batch_get_items",
     "batch_write_items",
+    "atomic_write",
 ]
 # Sync methods that return an async iterable.
 _DATASTORE_ITER_METHODS = ["query", "scan"]
@@ -106,12 +108,13 @@ _BUCKET_ASYNC_METHODS = [
     "get",
     "put",
     "delete",
+    "delete_many",
     "info",
     "exists",
     "copy",
     "sign_url",
 ]
-_BUCKET_ITER_METHODS = ["list"]
+_BUCKET_ITER_METHODS = ["list", "list_versions"]
 
 _CONFIG_METHODS = ["get", "get_or_throw", "get_all", "parse"]
 

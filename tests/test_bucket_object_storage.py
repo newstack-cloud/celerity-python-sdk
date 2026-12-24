@@ -51,9 +51,9 @@ class TestS3ObjectStorage:
         self, session: MagicMock, config: S3ObjectStorageConfig
     ) -> None:
         storage = S3ObjectStorage(session=session, config=config)
-        assert storage._client is None
+        assert storage._clients == {}
         await storage._ensure_client()
-        assert storage._client is not None
+        assert storage._clients != {}
         session.client.assert_called_once()
 
     @pytest.mark.asyncio
@@ -71,7 +71,7 @@ class TestS3ObjectStorage:
         storage = S3ObjectStorage(session=session, config=config)
         await storage._ensure_client()
         await storage.close()
-        assert storage._client is None
+        assert storage._clients == {}
 
     @pytest.mark.asyncio
     async def test_path_style_config(

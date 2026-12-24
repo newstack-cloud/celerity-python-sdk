@@ -9,7 +9,11 @@ import pytest
 if TYPE_CHECKING:
     from pathlib import Path
 
-from celerity.testing.blueprint import BlueprintResource, load_blueprint_resources
+from celerity.testing.blueprint import (
+    BlueprintFormatError,
+    BlueprintResource,
+    load_blueprint_resources,
+)
 
 
 @pytest.fixture
@@ -255,3 +259,84 @@ class TestAutoDiscovery:
         result = load_blueprint_resources()
         assert "fromJsonc" in result
         assert "fromJson" not in result
+
+
+# ---------------------------------------------------------------------------
+# Blueprint-language projects
+# ---------------------------------------------------------------------------
+
+
+MERGED_YAML = (
+    'resources:\n  auditDatabase:\n    type: "celerity/sqlDatabase"\n'
+    '    spec:\n      name: "audit"\n'
+)
+
+
+def _write_merged(root: Path) -> None:
+    merged = root / ".celerity" / "merged.blueprint.yaml"
+    merged.parent.mkdir(parents=True, exist_ok=True)
+    merged.write_text(MERGED_YAML)
+
+
+class TestBlueprintLanguage:
+    def test_discovers_merged_blueprint(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # app.blueprint is not YAML, so discovery falls through to the merged
+        # blueprint the CLI writes when the dev environment starts.
+        (tmp_path / "app.blueprint").write_text("resource myDb: celerity/sqlDatabase {}\n")
+        _write_merged(tmp_path)
+        monkeypatch.chdir(tmp_path)
+
+        result = load_blueprint_resources()
+
+        assert result["auditDatabase"].physical_name == "audit"
+
+    def test_redirects_a_supplied_blueprint_language_path(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # A supplied path must follow the same rules as a discovered one, or
+        # every resource resolves to its id and fails against names that do
+        # not exist.
+        blueprint = tmp_path / "app.blueprint"
+        blueprint.write_text("resource myDb: celerity/sqlDatabase {}\n")
+        _write_merged(tmp_path)
+        monkeypatch.chdir(tmp_path.parent)
+
+        result = load_blueprint_resources(str(blueprint))
+
+        assert result["auditDatabase"].physical_name == "audit"
+
+    def test_raises_without_a_merged_blueprint(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        (tmp_path / "app.bp").write_text("resource myDb: celerity/sqlDatabase {}\n")
+        monkeypatch.chdir(tmp_path)
+
+        with pytest.raises(BlueprintFormatError, match="celerity dev test"):
+            load_blueprint_resources()
+
+    def test_raises_for_a_supplied_path_without_a_merged_blueprint(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        blueprint = tmp_path / "app.bp"
+        blueprint.write_text("resource myDb: celerity/sqlDatabase {}\n")
+        monkeypatch.chdir(tmp_path.parent)
+
+        with pytest.raises(BlueprintFormatError, match="celerity dev test"):
+            load_blueprint_resources(str(blueprint))
+
+    def test_prefers_a_parseable_blueprint_over_the_merged_one(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        (tmp_path / "app.blueprint.yaml").write_text(
+            'resources:\n  usersDatastore:\n    type: "celerity/datastore"\n'
+            '    spec:\n      name: "users"\n'
+        )
+        _write_merged(tmp_path)
+        monkeypatch.chdir(tmp_path)
+
+        result = load_blueprint_resources()
+
+        assert "usersDatastore" in result
+        assert "auditDatabase" not in result

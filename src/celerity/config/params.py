@@ -51,6 +51,16 @@ class ConfigParam:
             ) -> None:
                 self.raw = raw        # ConfigNamespace
                 self.typed = typed    # AppConfig (validated)
+
+    An injected model is a snapshot. It is validated when the class holding
+    it is constructed, and that class is a singleton, so it does not follow a
+    namespace that has since re-read its store: a value rotated after start-up
+    is not reflected in it. A handler that must see the current value reads it
+    off the namespace, which re-reads the store as its values go stale::
+
+        async def page_size(self) -> int:
+            config = await self.raw.parse(AppConfig)
+            return config.MAX_PAGE_SIZE
     """
 
     resource_type: str = "config"

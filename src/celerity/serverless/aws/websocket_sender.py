@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from contextlib import asynccontextmanager
 from typing import Any
+
+from celerity.types.websocket import OutboundMessage, SendError, SendFailure
 
 logger = logging.getLogger("celerity.serverless.aws")
 
@@ -52,3 +55,25 @@ class ApiGatewayWebSocketSender:
                 Data=payload.encode("utf-8"),
             )
         logger.debug("sent message to connection %s", connection_id)
+
+    async def send_messages(self, messages: list[OutboundMessage]) -> None:
+        """Send several messages, returning once every outcome is known.
+
+        See :meth:`celerity.types.websocket.WebSocketSender.send_messages`.
+        """
+        outcomes = await asyncio.gather(
+            *(self.send_message(message.connection_id, message.data) for message in messages),
+            return_exceptions=True,
+        )
+
+        failures = [
+            SendFailure(
+                index=index,
+                connection_id=messages[index].connection_id,
+                error=str(outcome),
+            )
+            for index, outcome in enumerate(outcomes)
+            if isinstance(outcome, BaseException)
+        ]
+        if failures:
+            raise SendError(failures)

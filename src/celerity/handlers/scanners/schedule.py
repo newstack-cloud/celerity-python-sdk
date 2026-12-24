@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
+from celerity.handlers.handler_tag import compose_handler_tag
 from celerity.handlers.param_extractor import extract_param_metadata
 from celerity.handlers.scanners._utils import (
     collect_custom_metadata,
@@ -46,9 +47,11 @@ async def scan_schedule_handlers(
                 if schedule_meta is None:
                     continue
 
+                # Keyed on the method as well as the source: a schedule
+                # expression is not an identity either, and several methods can
+                # run on one schedule.
                 source = schedule_meta.get("source", "")
-                schedule_expr = schedule_meta.get("schedule", "")
-                handler_tag = source or schedule_expr or method_name
+                handler_tag = compose_handler_tag(source, method_name)
 
                 logger.debug(
                     "scan: tag=%s (%s.%s)", handler_tag, controller_class.__name__, method_name

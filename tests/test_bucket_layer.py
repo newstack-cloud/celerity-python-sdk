@@ -68,6 +68,59 @@ class TestObjectStorageLayer:
 
     @pytest.mark.asyncio
     @patch("celerity.resources.bucket.layer.create_object_storage")
+    async def test_passes_the_region_the_deployment_recorded(
+        self,
+        mock_factory: MagicMock,
+        resource_links_file: Callable[[dict[str, Any]], Path],
+    ) -> None:
+        # A bucket outside the application's own region records it, since an S3
+        # bucket ARN carries no region. The layer reads it alongside the name
+        # and hands both over, because what the region decides is which client
+        # the handle is built with.
+        mock_storage = MagicMock()
+        mock_storage.close = AsyncMock()
+        mock_factory.return_value = mock_storage
+
+        config_service = _make_config_service(
+            {"archiveBucket": "acme-central-archive", "archiveBucket_region": "us-east-1"}
+        )
+        resource_links_file({"archive": {"type": "bucket", "configKey": "archiveBucket"}})
+
+        layer = ObjectStorageLayer()
+        container = _make_container()
+        container._registered["ConfigService"] = config_service
+        ctx = _make_context(container)
+
+        await layer.handle(ctx, AsyncMock(return_value="ok"))
+
+        assert mock_factory.call_args.kwargs["resource_regions"] == {"archive": "us-east-1"}
+        assert mock_factory.call_args.kwargs["resource_ids"] == {"archive": "acme-central-archive"}
+
+    @pytest.mark.asyncio
+    @patch("celerity.resources.bucket.layer.create_object_storage")
+    async def test_records_no_region_for_a_bucket_the_deployment_recorded_none_for(
+        self,
+        mock_factory: MagicMock,
+        resource_links_file: Callable[[dict[str, Any]], Path],
+    ) -> None:
+        mock_storage = MagicMock()
+        mock_storage.close = AsyncMock()
+        mock_factory.return_value = mock_storage
+
+        config_service = _make_config_service({"myBucket": "actual-bucket-name"})
+        resource_links_file({"my-bucket": {"type": "bucket", "configKey": "myBucket"}})
+
+        layer = ObjectStorageLayer()
+        container = _make_container()
+        container._registered["ConfigService"] = config_service
+        ctx = _make_context(container)
+
+        await layer.handle(ctx, AsyncMock(return_value="ok"))
+
+        assert mock_factory.call_args.kwargs["resource_regions"] == {}
+
+    @pytest.mark.asyncio
+    @patch("celerity.resources.bucket.layer.create_object_storage")
     async def test_registers_single_resource_with_default(
         self,
         mock_factory: MagicMock,

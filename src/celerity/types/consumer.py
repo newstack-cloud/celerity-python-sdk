@@ -50,7 +50,15 @@ class ConsumerEventInput:
 
 @dataclass
 class MessageProcessingFailure:
-    """Identifies a message that failed processing."""
+    """One message in a batch that could not be processed.
+
+    Attributes:
+        message_id: Must be the id the message arrived with. An id matching
+            nothing in the batch would leave nothing behind, so the runtime
+            refuses the whole answer rather than acknowledging a batch it
+            cannot apply.
+        error_message: Optional description of what went wrong.
+    """
 
     message_id: str
     error_message: str | None = None
@@ -58,7 +66,27 @@ class MessageProcessingFailure:
 
 @dataclass
 class EventResult:
-    """Result of processing a consumer or schedule event."""
+    """Result of processing a consumer or schedule event.
+
+    For a source that acknowledges, a queue, a topic or a schedule, this decides
+    what happens to the message rather than only reporting what happened. A
+    success acknowledges it and it is not delivered again; a failure leaves it
+    on its source, which redelivers it according to its own rules.
+
+    Attributes:
+        success: Whether the event was processed successfully. Reporting success
+            for work the handler did not do means never seeing that work again.
+        failures: The messages in a batch that could not be processed. Naming
+            messages is how a handler answers for each one separately, those
+            named are left on the source to be delivered again and the rest are
+            acknowledged, so a handler that processed most of a batch does not
+            have all of it sent back. Failing without naming any answers for the
+            whole batch, and none of it is acknowledged. A non-empty list is
+            taken as the answer even alongside a success, and is ignored for
+            schedule handlers, which receive one message.
+        error_message: Optional error message, used for schedule handler
+            failures.
+    """
 
     success: bool
     failures: list[MessageProcessingFailure] | None = None

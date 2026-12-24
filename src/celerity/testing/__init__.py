@@ -1,6 +1,10 @@
 """Testing utilities for Celerity applications."""
 
-from celerity.testing.blueprint import BlueprintResource, load_blueprint_resources
+from celerity.testing.blueprint import (
+    BlueprintFormatError,
+    BlueprintResource,
+    load_blueprint_resources,
+)
 from celerity.testing.discovery import ResourceTokenInfo, discover_resource_tokens
 from celerity.testing.http import TestHttpClient, TestRequest, TestResponse, create_test_client
 from celerity.testing.jwt import generate_test_token
@@ -20,6 +24,7 @@ from celerity.testing.test_app_factory import create_test_app
 from celerity.testing.wait import wait_for
 
 __all__ = [
+    "BlueprintFormatError",
     "BlueprintResource",
     "MockAsyncIter",
     "ResourceTokenInfo",

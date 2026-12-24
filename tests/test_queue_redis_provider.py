@@ -168,10 +168,19 @@ class TestErrorWrapping:
 
     @pytest.mark.asyncio
     async def test_send_message_batch(self, queue: RedisQueue, mock_redis: AsyncMock) -> None:
+        # The whole pipeline is one round trip, so a failure means none of it
+        # was applied rather than some of it.
         pipe = mock_redis.pipeline.return_value
         pipe.execute.side_effect = Exception("pipeline fail")
-        with pytest.raises(QueueError, match="pipeline"):
-            await queue.send_message_batch([BatchSendEntry(id="e1", body="hi")])
+
+        result = await queue.send_message_batch(
+            [BatchSendEntry(id="e1", body="hi"), BatchSendEntry(id="e2", body="there")]
+        )
+
+        assert result.successful == []
+        assert [u.id for u in result.unsent] == ["e1", "e2"]
+        assert isinstance(result.unsent[0].error, QueueError)
+        assert "pipeline" in str(result.unsent[0].error)
 
 
 class TestTracerSpans:

@@ -36,6 +36,7 @@ from celerity.cli.types import (
     HandlerSpec,
 )
 from celerity.common.path_utils import join_handler_path
+from celerity.handlers.handler_tag import compose_handler_tag
 from celerity.metadata.keys import (
     CONSUMER_HANDLER,
     CUSTOM_METADATA,
@@ -157,10 +158,10 @@ def _build_method_annotations(
         return _build_websocket_annotations(meta)
 
     if method.handler_type == "consumer":
-        return _build_consumer_annotations(meta, handler.controller_metadata)
+        return _build_consumer_annotations(meta, handler.controller_metadata, method.method_name)
 
     if method.handler_type == "schedule":
-        return _build_schedule_annotations(meta)
+        return _build_schedule_annotations(meta, method.method_name)
 
     if method.handler_type == "custom":
         return _build_custom_annotations(meta)
@@ -201,6 +202,7 @@ def _build_websocket_annotations(
 def _build_consumer_annotations(
     meta: dict[str, Any],
     controller_meta: dict[str, Any],
+    method_name: str,
 ) -> dict[str, str | list[str] | bool]:
     annotations: dict[str, str | list[str] | bool] = {
         "celerity.handler.consumer": True,
@@ -213,11 +215,16 @@ def _build_consumer_annotations(
     if isinstance(consumer_handler, dict) and consumer_handler.get("route"):
         annotations["celerity.handler.consumer.route"] = consumer_handler["route"]
 
+    # The route is what the runtime routes on within a consumer, not a key that
+    # names a method, so the deploy target is given the registry key instead.
+    annotations["celerity.handler.tag"] = compose_handler_tag(source, method_name)
+
     return annotations
 
 
 def _build_schedule_annotations(
     meta: dict[str, Any],
+    method_name: str,
 ) -> dict[str, str | list[str] | bool]:
     schedule_meta = meta.get(SCHEDULE_HANDLER, {})
     annotations: dict[str, str | list[str] | bool] = {
@@ -230,6 +237,11 @@ def _build_schedule_annotations(
             annotations["celerity.handler.schedule.expression"] = schedule_meta["schedule"]
     elif isinstance(schedule_meta, str):
         annotations["celerity.handler.schedule.expression"] = schedule_meta
+
+    # A schedule event names only the rule that fired, so without this the
+    # deployed function has nothing to dispatch on.
+    source = schedule_meta.get("source") if isinstance(schedule_meta, dict) else None
+    annotations["celerity.handler.tag"] = compose_handler_tag(source, method_name)
     return annotations
 
 
@@ -377,6 +389,9 @@ def _serialize_guard(
     for key, value in guard.custom_metadata.items():
         if value is not None:
             annotations[f"celerity.handler.metadata.{key}"] = _serialize_annotation_value(value)
+
+    if guard.resource_refs:
+        annotations["celerity.handler.resource.ref"] = list(guard.resource_refs)
 
     if guard.guard_type == "class":
         class_name = guard.class_name or ""

@@ -19,6 +19,7 @@ def create_object_storage(
     tracer: CelerityTracer | None = None,
     provider: Platform | None = None,
     resource_ids: dict[str, str] | None = None,
+    resource_regions: dict[str, str] | None = None,
 ) -> ObjectStorage:
     """Create an ObjectStorage instance for the detected platform.
 
@@ -42,13 +43,13 @@ def create_object_storage(
     resolved_provider = provider or detect_platform()
 
     if resolved_provider == "aws":
-        return _create_s3_storage(config, tracer, resource_ids)
+        return _create_s3_storage(config, tracer, resource_ids, resource_regions)
 
     if resolved_provider == "local":
         # Local environments use MinIO (S3-compatible).
         # capture_s3_config() reads env vars including force_path_style
         # which is set to True for local environments.
-        return _create_s3_storage(config, tracer, resource_ids)
+        return _create_s3_storage(config, tracer, resource_ids, resource_regions)
 
     # Future: "gcp" -> GCS, "azure" -> Azure Blob Storage
     raise BucketError(f"Unsupported object storage provider: {resolved_provider!r}")
@@ -58,6 +59,7 @@ def _create_s3_storage(
     config: S3ObjectStorageConfig | None,
     tracer: CelerityTracer | None,
     resource_ids: dict[str, str] | None,
+    resource_regions: dict[str, str] | None = None,
 ) -> ObjectStorage:
     import aioboto3
 
@@ -67,5 +69,9 @@ def _create_s3_storage(
     resolved_config = config or capture_s3_config()
     session = aioboto3.Session()
     return S3ObjectStorage(
-        session=session, config=resolved_config, tracer=tracer, resource_ids=resource_ids
+        session=session,
+        config=resolved_config,
+        tracer=tracer,
+        resource_ids=resource_ids,
+        resource_regions=resource_regions,
     )

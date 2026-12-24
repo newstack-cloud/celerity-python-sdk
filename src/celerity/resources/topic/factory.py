@@ -19,6 +19,7 @@ def create_topic_client(
     tracer: CelerityTracer | None = None,
     provider: Platform | None = None,
     resource_ids: dict[str, str] | None = None,
+    resource_regions: dict[str, str] | None = None,
 ) -> TopicClient:
     """Create a TopicClient for the detected platform.
 
@@ -41,7 +42,7 @@ def create_topic_client(
     resolved_provider = provider or detect_platform()
 
     if resolved_provider == "aws":
-        return _create_sns_client(config, tracer, resource_ids)
+        return _create_sns_client(config, tracer, resource_ids, resource_regions)
 
     if resolved_provider == "local":
         return _create_redis_client(tracer, resource_ids)
@@ -54,6 +55,7 @@ def _create_sns_client(
     config: SNSTopicConfig | None,
     tracer: CelerityTracer | None,
     resource_ids: dict[str, str] | None,
+    resource_regions: dict[str, str] | None = None,
 ) -> TopicClient:
     import aioboto3
 
@@ -67,6 +69,7 @@ def _create_sns_client(
         config=resolved_config,
         tracer=tracer,
         resource_ids=resource_ids,
+        resource_regions=resource_regions,
     )
 
 

@@ -31,18 +31,23 @@ class RedisCacheClient(CacheClient):
         client: Redis[str] | RedisCluster[str],
         cluster_mode: bool,
         tracer: Any | None = None,
-        key_prefixes: dict[str, str] | None = None,
     ) -> None:
         self._client: Any = client
         self._cluster_mode = cluster_mode
         self._tracer = tracer
-        self._key_prefixes = key_prefixes or {}
 
-    def cache(self, name: str) -> Cache:
+    def cache(self, name: str, key_prefix: str = "") -> Cache:
+        """A handle onto this client's cache.
+
+        One client reaches one cache, so an application linking two of them has
+        two clients: two managed caches are two endpoints, two sets of
+        credentials and, where one is a cluster and the other is not, two kinds
+        of client.
+        """
         return RedisCache(
             client=self._client,
             cluster_mode=self._cluster_mode,
-            key_prefix=self._key_prefixes.get(name, ""),
+            key_prefix=key_prefix,
             resource_name=name,
             tracer=self._tracer,
         )
@@ -56,7 +61,6 @@ async def create_redis_cache_client(
     auth: CachePasswordAuth | CacheIamAuth,
     connection_config: ConnectionConfig,
     tracer: Any | None = None,
-    key_prefixes: dict[str, str] | None = None,
 ) -> RedisCacheClient:
     """Create a Redis client (standalone or cluster).
 
@@ -117,7 +121,6 @@ async def create_redis_cache_client(
         client=client,
         cluster_mode=connection_info.cluster_mode,
         tracer=tracer,
-        key_prefixes=key_prefixes,
     )
 
 

@@ -22,6 +22,7 @@ def create_datastore_client(
     provider: Platform | None = None,
     deploy_target: str | None = None,
     resource_ids: dict[str, str] | None = None,
+    resource_regions: dict[str, str] | None = None,
 ) -> DatastoreClient:
     """Create a datastore client for the detected platform.
 
@@ -49,10 +50,10 @@ def create_datastore_client(
     resolved_provider = provider or detect_platform()
 
     if resolved_provider == "aws":
-        return _create_dynamodb_client(config, tracer, resource_ids)
+        return _create_dynamodb_client(config, tracer, resource_ids, resource_regions)
 
     if resolved_provider == "local":
-        return _create_local_client(config, tracer, deploy_target, resource_ids)
+        return _create_local_client(config, tracer, deploy_target, resource_ids, resource_regions)
 
     # Future: "gcp" -> Firestore, "azure" -> CosmosDB
     raise DatastoreError(f"Unsupported datastore provider: {resolved_provider!r}")
@@ -62,6 +63,7 @@ def _create_dynamodb_client(
     config: DynamoDBDatastoreConfig | None,
     tracer: CelerityTracer | None,
     resource_ids: dict[str, str] | None,
+    resource_regions: dict[str, str] | None = None,
 ) -> DatastoreClient:
     import aioboto3
 
@@ -75,7 +77,11 @@ def _create_dynamodb_client(
     resolved_config = config or capture_dynamodb_config()
     session = aioboto3.Session()
     return DynamoDBDatastoreClient(
-        session=session, config=resolved_config, tracer=tracer, resource_ids=resource_ids
+        session=session,
+        config=resolved_config,
+        tracer=tracer,
+        resource_ids=resource_ids,
+        resource_regions=resource_regions,
     )
 
 
@@ -84,13 +90,14 @@ def _create_local_client(
     tracer: CelerityTracer | None,
     deploy_target: str | None,
     resource_ids: dict[str, str] | None,
+    resource_regions: dict[str, str] | None = None,
 ) -> DatastoreClient:
     """Select the local emulator based on deploy target."""
     target = (deploy_target or detect_cloud_deploy_target()).lower()
 
     if target in ("aws", "aws-serverless"):
         # DynamoDB Local (v0 default when no deploy target is specified)
-        return _create_dynamodb_client(config, tracer, resource_ids)
+        return _create_dynamodb_client(config, tracer, resource_ids, resource_regions)
 
     # Future:
     # "gcloud" / "gcloud-serverless" -> Firestore emulator

@@ -25,6 +25,11 @@ class AwsLambdaExtensionBackend(ConfigBackend):
         self._base_url = f"http://localhost:{port}"
         self._session_token = os.environ.get("AWS_SESSION_TOKEN", "")
 
+    @property
+    def caching(self) -> bool:
+        """The extension holds secret values between reads, so refresh is left off."""
+        return True
+
     async def fetch(self, store_id: str) -> dict[str, str]:
         url = f"{self._base_url}/secretsmanager/get?secretId={store_id}"
         try:

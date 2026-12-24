@@ -165,6 +165,29 @@ class TestCacheLayerSingleResource:
 
 
 class TestCacheLayerMultipleResources:
+    """Two linked caches are two managed caches.
+
+    Two endpoints, two sets of credentials and, where one is a cluster and the
+    other is not, two kinds of client. Sharing one connection between them would
+    send an application's writes to whichever resource was resolved first.
+    """
+
+    @staticmethod
+    def _two_caches() -> FakeConfigService:
+        return FakeConfigService(
+            {
+                "resources": FakeConfigNamespace(
+                    {
+                        "sessionCache_host": "sessions.abc.cache.amazonaws.com",
+                        "sessionCache": "session-c",
+                        "dataCache_host": "data.xyz.cache.amazonaws.com",
+                        "dataCache_clusterMode": "true",
+                        "dataCache": "data-c",
+                    }
+                )
+            }
+        )
+
     @pytest.mark.asyncio
     @patch("celerity.resources.cache.layer.create_redis_cache_client")
     async def test_no_default_token(
@@ -173,25 +196,10 @@ class TestCacheLayerMultipleResources:
         container: FakeContainer,
         multi_cache_env: None,
     ) -> None:
-        config_ns = FakeConfigNamespace(
-            {
-                "sessionCache_host": "localhost",
-                "sessionCache": "session-c",
-                "dataCache_host": "localhost",
-                "dataCache": "data-c",
-            }
-        )
-        config_service = FakeConfigService({"resources": config_ns})
-        container.register_value("ConfigService", config_service)
+        container.register_value("ConfigService", self._two_caches())
+        mock_create.return_value = MagicMock(cache=MagicMock(return_value=MagicMock()))
 
-        mock_client = MagicMock()
-        mock_client.cache.return_value = MagicMock()
-        mock_create.return_value = mock_client
-
-        layer = CacheLayer()
-        next_handler = AsyncMock(return_value="ok")
-
-        await layer.handle(FakeContext(container), next_handler)
+        await CacheLayer().handle(FakeContext(container), AsyncMock(return_value="ok"))
 
         # Both named tokens registered
         assert "celerity:cache:session" in container._registry
@@ -199,16 +207,96 @@ class TestCacheLayerMultipleResources:
         # No default token
         assert "celerity:cache:default" not in container._registry
 
+    @pytest.mark.asyncio
+    @patch("celerity.resources.cache.layer.create_redis_cache_client")
+    async def test_each_cache_gets_its_own_connection(
+        self,
+        mock_create: AsyncMock,
+        container: FakeContainer,
+        multi_cache_env: None,
+    ) -> None:
+        container.register_value("ConfigService", self._two_caches())
+        mock_create.side_effect = lambda *_args, **_kwargs: MagicMock(
+            cache=MagicMock(return_value=MagicMock())
+        )
+
+        await CacheLayer().handle(FakeContext(container), AsyncMock(return_value="ok"))
+
+        assert mock_create.await_count == 2
+        hosts = sorted(call.args[0].host for call in mock_create.await_args_list)
+        assert hosts == [
+            "data.xyz.cache.amazonaws.com",
+            "sessions.abc.cache.amazonaws.com",
+        ]
+
+    @pytest.mark.asyncio
+    @patch("celerity.resources.cache.layer.create_redis_cache_client")
+    async def test_a_cluster_and_a_single_instance_are_built_differently(
+        self,
+        mock_create: AsyncMock,
+        container: FakeContainer,
+        multi_cache_env: None,
+    ) -> None:
+        # The cluster flag decides which kind of client is built, so one
+        # connection for both could not have served them.
+        container.register_value("ConfigService", self._two_caches())
+        mock_create.side_effect = lambda *_args, **_kwargs: MagicMock(
+            cache=MagicMock(return_value=MagicMock())
+        )
+
+        await CacheLayer().handle(FakeContext(container), AsyncMock(return_value="ok"))
+
+        by_host = {
+            call.args[0].host: call.args[0].cluster_mode for call in mock_create.await_args_list
+        }
+        assert by_host["data.xyz.cache.amazonaws.com"] is True
+        assert by_host["sessions.abc.cache.amazonaws.com"] is False
+
+    @pytest.mark.asyncio
+    @patch("celerity.resources.cache.layer.create_redis_cache_client")
+    async def test_each_cache_reports_its_own_connection_details(
+        self,
+        mock_create: AsyncMock,
+        container: FakeContainer,
+        multi_cache_env: None,
+    ) -> None:
+        container.register_value("ConfigService", self._two_caches())
+        mock_create.side_effect = lambda *_args, **_kwargs: MagicMock(
+            cache=MagicMock(return_value=MagicMock())
+        )
+
+        await CacheLayer().handle(FakeContext(container), AsyncMock(return_value="ok"))
+
+        sessions = container._registry["celerity:cache-credentials:session"]
+        data = container._registry["celerity:cache-credentials:data"]
+        assert sessions.connection.host == "sessions.abc.cache.amazonaws.com"
+        assert data.connection.host == "data.xyz.cache.amazonaws.com"
+
 
 class TestCacheLayerDispose:
     @pytest.mark.asyncio
-    async def test_dispose_closes_client(self) -> None:
+    async def test_dispose_closes_every_connection(self) -> None:
         layer = CacheLayer()
-        mock_client = AsyncMock()
-        layer._client = mock_client  # type: ignore[assignment]
+        first, second = AsyncMock(), AsyncMock()
+        layer._clients = [first, second]
 
         await layer.dispose()
-        mock_client.close.assert_awaited_once()
+
+        first.close.assert_awaited_once()
+        second.close.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_one_connection_that_will_not_close_does_not_strand_the_rest(
+        self,
+    ) -> None:
+        layer = CacheLayer()
+        broken, working = AsyncMock(), AsyncMock()
+        broken.close.side_effect = RuntimeError("connection already gone")
+        layer._clients = [broken, working]
+
+        await layer.dispose()
+
+        working.close.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_dispose_no_client(self) -> None:

@@ -13,6 +13,7 @@ from celerity.resources.queue.types import (
     BatchSendEntry,
     BatchSendResult,
     BatchSendSuccess,
+    BatchSendUnsent,
     Queue,
     QueueClient,
     SendMessageOptions,
@@ -154,7 +155,10 @@ class RedisQueue(Queue):
                 pipe.xadd(self._stream_key, fields)
             results = await pipe.execute()
         except Exception as exc:
-            raise QueueError(f"Redis pipeline XADD failed: {exc}", cause=exc) from exc
+            # The whole pipeline is one round trip, so a failure means none of
+            # it was applied rather than some of it.
+            error = QueueError(f"Redis pipeline XADD failed: {exc}", cause=exc)
+            return BatchSendResult(unsent=[BatchSendUnsent(id=e.id, error=error) for e in entries])
 
         successful = [
             BatchSendSuccess(

@@ -83,9 +83,17 @@ class TestErrorWrapping:
 
     @pytest.mark.asyncio
     async def test_send_message_batch(self, queue: SQSQueue, mock_client: AsyncMock) -> None:
+        # A failed request is reported rather than raised: a caller handed an
+        # error cannot tell which of their messages went.
         mock_client.send_message_batch.side_effect = Exception("batch boom")
-        with pytest.raises(QueueError, match="send_message_batch"):
-            await queue.send_message_batch([BatchSendEntry(id="e1", body="hi")])
+
+        result = await queue.send_message_batch([BatchSendEntry(id="e1", body="hi")])
+
+        assert result.successful == []
+        assert result.failed == []
+        assert [u.id for u in result.unsent] == ["e1"]
+        assert isinstance(result.unsent[0].error, QueueError)
+        assert "send_message_batch" in str(result.unsent[0].error)
 
 
 class TestTracerSpans:
@@ -107,7 +115,7 @@ class TestTracerSpans:
         self, traced_queue: SQSQueue, mock_client: AsyncMock, mock_tracer: AsyncMock
     ) -> None:
         mock_client.send_message_batch.return_value = {
-            "Successful": [{"Id": "e1", "MessageId": "m1"}],
+            "Successful": [{"Id": "0", "MessageId": "m1"}],
             "Failed": [],
         }
         await traced_queue.send_message_batch([BatchSendEntry(id="e1", body="hi")])
@@ -196,27 +204,98 @@ class TestBatchChunking:
     async def test_collects_partial_failures_across_chunks(
         self, queue: SQSQueue, mock_client: AsyncMock
     ) -> None:
+        # SQS answers about an entry by the position it was sent at, which
+        # restarts at zero in each chunk.
         mock_client.send_message_batch.side_effect = [
             {
-                "Successful": [{"Id": "e0", "MessageId": "m0"}],
-                "Failed": [{"Id": "e1", "Code": "Err", "Message": "fail", "SenderFault": True}],
+                "Successful": [{"Id": "0", "MessageId": "m0"}],
+                "Failed": [{"Id": "1", "Code": "Err", "Message": "fail", "SenderFault": True}],
             },
             {
-                "Successful": [{"Id": "e10", "MessageId": "m10"}],
+                "Successful": [{"Id": "0", "MessageId": "m10"}],
                 "Failed": [],
             },
         ]
         entries = [BatchSendEntry(id=f"e{i}", body=f"msg-{i}") for i in range(12)]
         result = await queue.send_message_batch(entries)
         assert len(result.successful) == 2
+        assert [success.id for success in result.successful] == ["e0", "e10"]
         assert len(result.failed) == 1
         assert result.failed[0].id == "e1"
         assert result.failed[0].sender_fault is True
+        assert result.unsent == []
+
+    @pytest.mark.asyncio
+    async def test_addresses_entries_by_position_not_by_the_callers_id(
+        self, queue: SQSQueue, mock_client: AsyncMock
+    ) -> None:
+        # SQS holds the ids of one request to a narrow alphabet and requires
+        # them to be unique, neither of which a caller naming its own entries
+        # can be held to.
+        mock_client.send_message_batch.return_value = {
+            "Successful": [{"Id": "0", "MessageId": "m0"}, {"Id": "1", "MessageId": "m1"}],
+            "Failed": [],
+        }
+        entries = [
+            BatchSendEntry(id="orders/created @ 1", body="a"),
+            BatchSendEntry(id="orders/created @ 1", body="b"),
+        ]
+
+        result = await queue.send_message_batch(entries)
+
+        sent = mock_client.send_message_batch.call_args.kwargs["Entries"]
+        assert [e["Id"] for e in sent] == ["0", "1"]
+        assert [s.id for s in result.successful] == ["orders/created @ 1"] * 2
+        assert [s.message_id for s in result.successful] == ["m0", "m1"]
+
+    @pytest.mark.asyncio
+    async def test_keeps_what_earlier_requests_sent_when_a_later_one_fails(
+        self, queue: SQSQueue, mock_client: AsyncMock
+    ) -> None:
+        # A batch over the limit is more than one request. A caller told only
+        # that the batch failed would send the chunks that went a second time.
+        mock_client.send_message_batch.side_effect = [
+            {
+                "Successful": [{"Id": str(i), "MessageId": f"m{i}"} for i in range(10)],
+                "Failed": [],
+            },
+            Exception("throttled"),
+        ]
+        entries = [BatchSendEntry(id=f"e{i}", body=f"msg-{i}") for i in range(12)]
+
+        result = await queue.send_message_batch(entries)
+
+        assert len(result.successful) == 10
+        assert [u.id for u in result.unsent] == ["e10", "e11"]
+
+    @pytest.mark.asyncio
+    async def test_accounts_for_every_entry_exactly_once(
+        self, queue: SQSQueue, mock_client: AsyncMock
+    ) -> None:
+        # What the three lists are for: a caller reads what to retry rather than
+        # working it out by comparing the result against what it handed over.
+        mock_client.send_message_batch.side_effect = [
+            {
+                "Successful": [{"Id": str(i), "MessageId": f"m{i}"} for i in range(1, 10)],
+                "Failed": [{"Id": "0", "Code": "Err", "SenderFault": True}],
+            },
+            Exception("throttled"),
+        ]
+        entries = [BatchSendEntry(id=f"e{i}", body=f"msg-{i}") for i in range(12)]
+
+        result = await queue.send_message_batch(entries)
+
+        accounted = (
+            [s.id for s in result.successful]
+            + [f.id for f in result.failed]
+            + [u.id for u in result.unsent]
+        )
+        assert sorted(accounted) == sorted(e.id for e in entries)
 
     @pytest.mark.asyncio
     async def test_batch_entry_params(self, queue: SQSQueue, mock_client: AsyncMock) -> None:
         mock_client.send_message_batch.return_value = {
-            "Successful": [{"Id": "e1", "MessageId": "m1"}],
+            "Successful": [{"Id": "0", "MessageId": "m1"}],
             "Failed": [],
         }
         entry = BatchSendEntry(

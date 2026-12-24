@@ -48,17 +48,24 @@ from celerity.types.module import (
 from celerity.types.schedule import ScheduleEventInput
 from celerity.types.websocket import (
     WEBSOCKET_SENDER_TOKEN,
+    BinaryWebSocketSender,
+    OutboundBinaryMessage,
+    OutboundMessage,
+    SendError,
+    SendFailure,
     WebSocketEventType,
     WebSocketMessage,
     WebSocketMessageType,
     WebSocketRequestContext,
     WebSocketSender,
     WebSocketSendOptions,
+    supports_binary,
 )
 
 __all__ = [
     "WEBSOCKET_SENDER_TOKEN",
     "BaseHandlerContext",
+    "BinaryWebSocketSender",
     "BucketEvent",
     "BucketEventType",
     "CelerityLayer",
@@ -81,6 +88,8 @@ __all__ = [
     "HttpResponse",
     "MessageProcessingFailure",
     "ModuleMetadata",
+    "OutboundBinaryMessage",
+    "OutboundMessage",
     "ParamMetadata",
     "ResolvedConsumerHandler",
     "ResolvedCustomHandler",
@@ -92,6 +101,8 @@ __all__ = [
     "ScheduleEventInput",
     "ScheduleHandlerContext",
     "Schema",
+    "SendError",
+    "SendFailure",
     "ServiceContainer",
     "SourceType",
     "ValidatedConsumerMessage",
@@ -103,4 +114,5 @@ __all__ = [
     "WebSocketRequestContext",
     "WebSocketSendOptions",
     "WebSocketSender",
+    "supports_binary",
 ]

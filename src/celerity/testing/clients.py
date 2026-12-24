@@ -122,7 +122,6 @@ async def _create_cache_handles(
         auth_mode="password",
         user=None,
         key_prefix="",
-        region=None,
     )
     auth = CachePasswordAuth(password=None)
     connection_config = resolve_connection_config("local")
@@ -156,7 +155,7 @@ async def _create_config_handles(
     handles: dict[str, Any],
 ) -> None:
     from celerity.config.backends.local import LocalConfigBackend
-    from celerity.config.service import ConfigServiceImpl
+    from celerity.config.service import StaticConfigNamespace
 
     backend = LocalConfigBackend()
 
@@ -169,7 +168,7 @@ async def _create_config_handles(
             data = await backend.fetch(store_id)
         else:
             data = {}
-        handles[info.token] = ConfigServiceImpl(data)
+        handles[info.token] = StaticConfigNamespace(data)
 
 
 async def _create_sql_handles(

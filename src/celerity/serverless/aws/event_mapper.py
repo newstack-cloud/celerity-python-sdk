@@ -166,15 +166,16 @@ def map_api_gateway_websocket_event(
     }
     ws_event_type = event_type_map.get(event_type_str, "message")
 
-    # Parse body.
+    # Parse body. Text only, because that is all that can arrive: API Gateway
+    # WebSocket APIs do not accept binary frames, and reject a client that
+    # sends one by disconnecting it with close code 1003. Nothing here is ever
+    # in the Celerity Binary Message Format, and reading a body as framed bytes
+    # would hand a handler a route invented from the payload's own first byte.
     body = event.get("body")
     json_body: Any = None
     binary_body: bytes | None = None
-    is_base64 = event.get("isBase64Encoded", False)
 
-    if body and is_base64:
-        binary_body = base64.b64decode(body)
-    elif body:
+    if body:
         try:
             json_body = json.loads(body)
         except (json.JSONDecodeError, TypeError):
@@ -196,9 +197,8 @@ def map_api_gateway_websocket_event(
             client_ip=request_context.get("http", {}).get("sourceIp", ""),
         )
 
-    msg_type = WebSocketMessageType.JSON if json_body is not None else WebSocketMessageType.BINARY
     message = WebSocketMessage(
-        message_type=msg_type,
+        message_type=WebSocketMessageType.JSON,
         event_type=WebSocketEventType(ws_event_type),
         connection_id=connection_id,
         message_id=request_id,

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+import json
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
+from celerity.config.secrets import resolve_secret_resolver
 from celerity.resources._common import Platform, detect_platform
 from celerity.resources.sql_database.config import build_connection_url
 from celerity.resources.sql_database.errors import SqlDatabaseError
@@ -45,7 +47,10 @@ async def resolve_database_credentials(
         {configKey}_ssl         (default "true", forced for IAM)
         {configKey}_authMode    ("password" | "iam", default "password")
         {configKey}_readHost    (optional, enables read replica)
-        {configKey}_password    (required for password mode)
+        {configKey}_password    (password mode, or a reference below)
+        {configKey}_credentialsSecretId
+                                (password mode, a reference to the secret
+                                 holding the generated password)
     """
     host = await config_namespace.get(f"{config_key}_host")
     if not host:
@@ -107,9 +112,7 @@ async def resolve_database_credentials(
         )
         return info, SqlIamAuth(token_provider=token_provider, url=url, read_url=read_url)
 
-    password = await config_namespace.get(f"{config_key}_password")
-    if not password:
-        raise SqlDatabaseError(f"Missing required config key: {config_key}_password")
+    password = await _resolve_password(config_namespace, config_key, detect_platform())
 
     url = build_connection_url(db_engine, user, password, host, port, database, ssl)
     read_url = (
@@ -148,3 +151,80 @@ def _resolve_iam_token_provider(
     raise SqlDatabaseError(
         f"IAM auth is not supported on platform {platform!r}. Supported platforms: aws"
     )
+
+
+async def _resolve_password(
+    config_namespace: ConfigNamespace,
+    config_key: str,
+    platform: Platform,
+) -> str:
+    """The application user's password, from wherever this environment keeps it.
+
+    Local development seeds the literal into the namespace, because there it is
+    a fixed constant nobody needs to protect. A deployed database has a
+    generated password living in a secret, and the namespace carries a reference
+    to it: the password can rotate, and a copy in the parameter store would keep
+    working right up until it silently did not.
+
+    Neither the store the secret lives in nor the shape it is stored in is this
+    function's business. A reference is an opaque id handed to whoever knows how
+    to read it, and what comes back is taken either way:
+
+    - a JSON object, from which the ``password`` field is read. AWS deploys
+      create the secret in this shape to match an AWS-managed RDS secret, so the
+      same rotation tooling works against either.
+    - anything else, which is the password itself. A secret store that holds a
+      plain string, as one holding a generated database password commonly does,
+      needs no wrapper to be readable here.
+
+    Only the password is taken from an object; the user comes from config.
+    """
+    literal = await config_namespace.get(f"{config_key}_password")
+    if literal:
+        return literal
+
+    secret_id = await config_namespace.get(f"{config_key}_credentialsSecretId")
+    if not secret_id:
+        raise SqlDatabaseError(
+            f"Missing {config_key}_password and {config_key}_credentialsSecretId; "
+            "password auth needs one of them"
+        )
+
+    secrets = resolve_secret_resolver(platform)
+    if secrets is None:
+        raise SqlDatabaseError(
+            f"{config_key}_credentialsSecretId refers to a secret, but no secret "
+            f"store is configured for platform {platform!r}"
+        )
+
+    try:
+        raw = await secrets.get_string(secret_id)
+    except Exception as err:
+        raise SqlDatabaseError(
+            f'reading credentials for "{config_key}" from {secret_id}: {err}'
+        ) from err
+
+    fields = _credential_fields(raw)
+    if fields is None:
+        return raw
+
+    # An object that carries no password is a secret of the wrong kind rather
+    # than a password that happens to look like JSON — pointed at the master
+    # secret by mistake, say. Reading it as the password would send the whole
+    # object as one.
+    password = fields.get("password")
+    if not isinstance(password, str) or not password:
+        raise SqlDatabaseError(
+            f'the secret {secret_id} for "{config_key}" is an object with no password field'
+        )
+    return password
+
+
+def _credential_fields(raw: str) -> dict[str, Any] | None:
+    """The secret read as an object of credential fields, or None where it is not one."""
+    try:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return None
+
+    return parsed if isinstance(parsed, dict) else None

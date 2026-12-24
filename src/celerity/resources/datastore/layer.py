@@ -6,7 +6,11 @@ import contextlib
 import logging
 from typing import TYPE_CHECKING, Any
 
-from celerity.config.service import CONFIG_SERVICE_TOKEN, RESOURCE_CONFIG_NAMESPACE
+from celerity.config.service import (
+    CONFIG_SERVICE_TOKEN,
+    REGION_SUFFIX,
+    RESOURCE_CONFIG_NAMESPACE,
+)
 from celerity.resources._common import capture_resource_links, get_links_of_type
 from celerity.resources._tokens import default_token, resource_token
 from celerity.resources.datastore.factory import create_datastore_client
@@ -55,12 +59,23 @@ class DatastoreLayer(CelerityLayer):
 
         # Resolve all resource name → physical ID mappings first.
         resource_ids: dict[str, str] = {}
+        resource_regions: dict[str, str] = {}
         for resource_name, config_key in datastore_links.items():
             physical_id = await resource_config.get(config_key)
             resource_ids[resource_name] = physical_id or resource_name
+            # Absent for a resource this deployment created, which is in the
+            # application's own region. Recorded for one the blueprint declares
+            # as external, which may be elsewhere.
+            region = await resource_config.get(f"{config_key}{REGION_SUFFIX}")
+            if region:
+                resource_regions[resource_name] = region
 
         # One shared client with the full mapping.
-        client = create_datastore_client(tracer=tracer, resource_ids=resource_ids)
+        client = create_datastore_client(
+            tracer=tracer,
+            resource_ids=resource_ids,
+            resource_regions=resource_regions,
+        )
         self._client = client
 
         for resource_name in datastore_links:

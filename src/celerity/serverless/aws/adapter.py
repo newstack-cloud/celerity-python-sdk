@@ -12,8 +12,10 @@ import asyncio
 import logging
 import os
 import signal
+import time
 from typing import Any
 
+from celerity.serverless.aws.client_ack import client_ack_request, compose_client_ack
 from celerity.serverless.aws.event_mapper import (
     detect_event_type,
     map_api_gateway_v2_event,
@@ -218,6 +220,15 @@ async def _handle_websocket(
         sender = ApiGatewayWebSocketSender(endpoint_url)
         container.register("WebSocketSender", {"use_value": sender})
 
+    # Answered here rather than by the application, and before the handler
+    # runs. The protocol says a message that asked to be acknowledged is
+    # acknowledged on receipt, which is what lets a client stop its resend timer
+    # without waiting on however long the work takes. It also has to happen
+    # whether or not this message reaches a handler at all: the client asked
+    # whether its message arrived, and it did.
+    if container.has("WebSocketSender"):
+        await _acknowledge_receipt(await container.resolve("WebSocketSender"), message)
+
     route = event.get("requestContext", {}).get("routeKey", "$default")
     handler = registry.get_handler("websocket", route)
     if handler is None:
@@ -234,6 +245,38 @@ async def _handle_websocket(
         },
     )
     return {"statusCode": 200}
+
+
+async def _acknowledge_receipt(sender: Any, message: Any) -> None:
+    """Tell a client its message arrived, where it asked to be told.
+
+    The application implements none of this: the protocol is the SDK's to speak,
+    and a handler that had to acknowledge its own messages would be
+    reimplementing it once per application, differently each time.
+
+    A failure to acknowledge is logged and swallowed. The message itself did
+    arrive, and failing the invocation over the receipt would have consequences
+    the client never asked for — the client's own resend, after its timeout, is
+    the recovery the protocol already specifies for an acknowledgement that goes
+    missing.
+    """
+    message_id = client_ack_request(message.json_body)
+    if message_id is None:
+        return
+
+    try:
+        await sender.send_message(
+            message.connection_id,
+            compose_client_ack(message_id, int(time.time())),
+        )
+        logger.debug("acknowledged message %s from %s", message_id, message.connection_id)
+    except Exception as err:
+        logger.warning(
+            "could not acknowledge message %s from %s: %s",
+            message_id,
+            message.connection_id,
+            err,
+        )
 
 
 async def _handle_custom(

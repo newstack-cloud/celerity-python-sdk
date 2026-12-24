@@ -8,6 +8,7 @@ from celerity.resources._tokens import default_token, resource_token
 from celerity.resources.cache.types import Cache
 
 if TYPE_CHECKING:
+    from celerity.resources.cache.credentials import CacheCredentials
     from celerity.types.container import ServiceContainer
 
 
@@ -33,6 +34,11 @@ class CacheParam:
 
     def __init__(self, name: str | None = None) -> None:
         self.resource_name = name
+
+
+def cache_credentials_token(resource_name: str) -> str:
+    """Create a DI token for a named cache resource's credentials."""
+    return resource_token("cache-credentials", resource_name)
 
 
 def cache_token(resource_name: str) -> str:
@@ -62,4 +68,29 @@ async def get_cache(
     """
     token = cache_token(resource_name) if resource_name else DEFAULT_CACHE_TOKEN
     result: Cache = await container.resolve(token)
+    return result
+
+
+DEFAULT_CACHE_CREDENTIALS_TOKEN = default_token("cache-credentials")
+
+
+async def get_cache_credentials(
+    container: ServiceContainer,
+    resource_name: str | None = None,
+) -> CacheCredentials:
+    """Resolve a cache's connection details from the container.
+
+    For creating your own Redis client, which is how the capabilities outside
+    the portable contract are reached. See
+    https://celerityframework.io/docs/framework/applications/cache-sdk-operations#credentials-provider
+
+    Args:
+        container: The DI container.
+        resource_name: Optional resource name. If ``None``, resolves the
+            default cache.
+    """
+    token = (
+        cache_credentials_token(resource_name) if resource_name else DEFAULT_CACHE_CREDENTIALS_TOKEN
+    )
+    result: CacheCredentials = await container.resolve(token)
     return result

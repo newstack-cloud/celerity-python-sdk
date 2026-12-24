@@ -13,6 +13,7 @@ from celerity.resources.topic.types import (
     BatchPublishEntry,
     BatchPublishResult,
     BatchPublishSuccess,
+    BatchPublishUnsent,
     PublishOptions,
     Topic,
     TopicClient,
@@ -165,7 +166,12 @@ class RedisTopic(Topic):
                 pipe.publish(self._channel, json.dumps(envelope))
             await pipe.execute()
         except Exception as exc:
-            raise TopicError(f"Redis pipeline PUBLISH failed: {exc}", cause=exc) from exc
+            # The whole pipeline is one round trip, so a failure means none of
+            # it was applied rather than some of it.
+            error = TopicError(f"Redis pipeline PUBLISH failed: {exc}", cause=exc)
+            return BatchPublishResult(
+                unsent=[BatchPublishUnsent(id=e.id, error=error) for e in entries]
+            )
 
         for i, entry in enumerate(entries):
             successful.append(BatchPublishSuccess(id=entry.id, message_id=message_ids[i]))

@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import logging
 import os
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from celerity.config.backends.empty import EmptyConfigBackend
 from celerity.config.params import config_namespace_token
 from celerity.config.service import (
     CONFIG_SERVICE_TOKEN,
+    DEFAULT_NAMESPACE,
+    ConfigNamespaceImpl,
     ConfigService,
-    ConfigServiceImpl,
 )
 from celerity.di.dependency_tokens import pending_parsed_configs
 from celerity.resources._common import detect_platform, detect_runtime_mode
@@ -19,20 +21,70 @@ from celerity.types.container import FactoryProvider
 from celerity.types.layer import CelerityLayer
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from celerity.config.backends.types import ConfigBackend
 
 logger = logging.getLogger("celerity.config")
+
+STORE_ID_ENV_VAR = "CELERITY_CONFIG_STORE_ID"
+"""Names the store of an application with one, which is registered as
+``default``."""
+
+STORE_KIND_ENV_VAR = "CELERITY_CONFIG_STORE_KIND"
+"""How the unnamed store holds its values."""
+
+REFRESH_ENV_VAR = "CELERITY_CONFIG_REFRESH_INTERVAL_MS"
+"""How long values are held before being read again, in milliseconds.
+
+Zero, or anything that is not a positive number, holds them for the life of
+the process.
+"""
+
+DEFAULT_REFRESH_INTERVAL_MS = 30_000
+"""How long values are held in memory before re-reading the store.
+
+A store is read once and then held, so without this a rotated secret would
+not be picked up until the execution environment was recycled, which for a
+warm serverless function can be hours.
+"""
+
+DEFAULT_STORE_KIND = "secrets-manager"
+
+_NAMESPACE_PREFIX = "CELERITY_CONFIG_"
+_STORE_ID_SUFFIX = "_STORE_ID"
+_STORE_KIND_SUFFIX = "_STORE_KIND"
+_STORE_PREFIX_SUFFIX = "_STORE_PREFIX"
+_NAMESPACE_SUFFIX = "_NAMESPACE"
+
+
+@dataclass(frozen=True)
+class DiscoveredStore:
+    """A config store the deployment described."""
+
+    name: str
+    store_id: str
+    kind: str
+    prefix: str | None
 
 
 class ConfigLayer(CelerityLayer):
     """System layer that initialises ConfigService.
 
-    Reads config store settings from environment:
+    Reads config store settings from environment variables the deploy engine
+    sets:
 
-    - ``CELERITY_CONFIG_STORE_ID`` -- single namespace store ID
-    - ``CELERITY_CONFIG_STORE_KIND`` -- ``"parameter-store"`` or
-      ``"secrets-manager"`` (default ``"secrets-manager"``)
-    - ``CELERITY_RUNTIME`` -- present = runtime, absent = functions
+    - ``CELERITY_CONFIG_STORE_ID`` -- a store described without a name,
+      registered as ``default``
+    - ``CELERITY_CONFIG_<NS>_STORE_ID`` -- a named store, with
+      ``_STORE_KIND``, ``_STORE_PREFIX`` and ``_NAMESPACE`` alongside it.
+      The resources namespace is described this way, as
+      ``CELERITY_CONFIG_RESOURCES_STORE_ID``.
+    - ``CELERITY_CONFIG_REFRESH_INTERVAL_MS`` -- how long values are held
+
+    No store is read here. Each is read on the first value asked for, so an
+    application declaring config it never reads pays nothing, and a cold start
+    is not spent on a store this invocation does not touch.
 
     Registers ``ConfigService`` in the DI container under
     ``CONFIG_SERVICE_TOKEN``. Runs once (idempotent init).
@@ -49,47 +101,7 @@ class ConfigLayer(CelerityLayer):
         return await next_handler()
 
     async def _init(self, container: Any) -> None:
-        config_service = ConfigService()
-        platform = detect_platform()
-        runtime_mode = detect_runtime_mode()
-
-        store_id = os.environ.get("CELERITY_CONFIG_STORE_ID")
-        store_kind = os.environ.get("CELERITY_CONFIG_STORE_KIND", "secrets-manager")
-
-        if store_id:
-            backend = _resolve_backend(platform, store_kind, runtime_mode)
-            data = await backend.fetch(store_id)
-            ns = ConfigServiceImpl(data)
-            config_service.register_namespace("resources", ns)
-            logger.debug(
-                "config: loaded %d keys from %s (%s/%s)",
-                len(data),
-                store_id,
-                platform,
-                store_kind,
-            )
-        else:
-            config_service.register_namespace("resources", ConfigServiceImpl())
-            logger.debug("config: no CELERITY_CONFIG_STORE_ID, using empty config")
-
-        # Check for additional namespaces (CELERITY_CONFIG_<NS>_STORE_ID pattern).
-        for key, value in os.environ.items():
-            if key.startswith("CELERITY_CONFIG_") and key.endswith("_STORE_ID"):
-                if key == "CELERITY_CONFIG_STORE_ID":
-                    continue
-                prefix_len = len("CELERITY_CONFIG_")
-                suffix_len = len("_STORE_ID")
-                env_key = key[prefix_len:-suffix_len]
-                # Use the _NAMESPACE env var if set (preserves original casing
-                # like "appConfig"), otherwise fall back to lowercased env key.
-                ns_env_key = f"CELERITY_CONFIG_{env_key}_NAMESPACE"
-                ns_name = os.environ.get(ns_env_key, env_key.lower())
-                kind_key = f"CELERITY_CONFIG_{env_key}_STORE_KIND"
-                ns_kind = os.environ.get(kind_key, store_kind)
-                ns_backend = _resolve_backend(platform, ns_kind, runtime_mode)
-                ns_data = await ns_backend.fetch(value)
-                config_service.register_namespace(ns_name, ConfigServiceImpl(ns_data))
-                logger.debug("config: loaded namespace %s (%d keys)", ns_name, len(ns_data))
+        config_service = build_config_service(os.environ)
 
         container.register_value(CONFIG_SERVICE_TOKEN, config_service)
 
@@ -106,12 +118,152 @@ class ConfigLayer(CelerityLayer):
         container.add_resolve_hook(_parsed_config_resolve_hook)
 
 
+def build_config_service(env: Mapping[str, str]) -> ConfigService:
+    """Build the service the deployment described.
+
+    An application whose deployment described no store gets a service with no
+    namespaces rather than an error. Asking it for a value then says that the
+    application declares no celerity/config resource, which is true and more
+    useful than a failure at startup for configuration nothing may read.
+    """
+    service = ConfigService()
+    platform = detect_platform()
+    runtime_mode = detect_runtime_mode()
+    refresh_interval_ms = resolve_refresh_interval(env)
+
+    for store in discover_stores(env):
+        backend = _resolve_backend(platform, store.kind, runtime_mode)
+        # A backend that holds values between reads is left alone: refreshing
+        # on top of one re-reads its cache rather than the store.
+        interval = None if backend.caching else refresh_interval_ms
+        service.register_namespace(
+            store.name,
+            ConfigNamespaceImpl(backend, store.store_id, interval, store.prefix),
+        )
+        logger.debug(
+            "config: namespace %s -> store %s (%s/%s, refresh=%s)",
+            store.name,
+            store.store_id,
+            platform,
+            store.kind,
+            f"{interval}ms" if interval else "disabled",
+        )
+
+    if not service.namespace_names:
+        logger.debug("config: no config stores described, no namespaces registered")
+
+    return service
+
+
+def discover_stores(env: Mapping[str, str]) -> list[DiscoveredStore]:
+    """Read the stores the deployment described out of the environment.
+
+    Both forms, together. An application's own store may be described without
+    a name, in which case it is registered as ``default``, and the deploy
+    engine describes the resources store under its name whatever the
+    application does: reading only one form would drop the other, and dropping
+    the resources store leaves every resource handle unable to resolve the
+    thing it names.
+    """
+    stores: list[DiscoveredStore] = []
+
+    unnamed_store_id = env.get(STORE_ID_ENV_VAR)
+    if unnamed_store_id:
+        stores.append(
+            DiscoveredStore(
+                name=DEFAULT_NAMESPACE,
+                store_id=unnamed_store_id,
+                kind=env.get(STORE_KIND_ENV_VAR) or DEFAULT_STORE_KIND,
+                prefix=None,
+            )
+        )
+
+    for name, value in env.items():
+        key = _named_store_key(name)
+        if key is None or not value:
+            continue
+
+        prefix = env.get(f"{_NAMESPACE_PREFIX}{key}{_STORE_PREFIX_SUFFIX}")
+        # NAMESPACE carries the name as authored: env var names are upper-cased
+        # and stripped, so "appConfig" reaches us as "APPCONFIG" and lowercasing
+        # is the only guess available, which registers a namespace under a name
+        # no handler asks for. It falls back to the store prefix, and then to
+        # the key itself, so a deployment that says only where the values are
+        # still produces a namespace with a usable name.
+        stores.append(
+            DiscoveredStore(
+                name=env.get(f"{_NAMESPACE_PREFIX}{key}{_NAMESPACE_SUFFIX}")
+                or prefix
+                or key.lower(),
+                store_id=value,
+                kind=env.get(f"{_NAMESPACE_PREFIX}{key}{_STORE_KIND_SUFFIX}")
+                or env.get(STORE_KIND_ENV_VAR)
+                or DEFAULT_STORE_KIND,
+                prefix=prefix,
+            )
+        )
+
+    # Sorted so that a service is built the same way every time, whatever
+    # order the environment happens to be in.
+    return sorted(stores, key=lambda store: store.name)
+
+
+def _named_store_key(env_var_name: str) -> str | None:
+    """The name a store was described under, from the variable holding its id.
+
+    ``CELERITY_CONFIG_ORDERS_STORE_ID`` -> ``ORDERS``.
+    """
+    if not env_var_name.startswith(_NAMESPACE_PREFIX):
+        return None
+    if not env_var_name.endswith(_STORE_ID_SUFFIX):
+        return None
+
+    key = env_var_name[len(_NAMESPACE_PREFIX) : -len(_STORE_ID_SUFFIX)]
+    # CELERITY_CONFIG_STORE_ID is the unnamed store, handled separately, and
+    # would otherwise be read as a store named "STORE".
+    if not key or key == "STORE":
+        return None
+
+    return key
+
+
+def resolve_refresh_interval(env: Mapping[str, str]) -> int | None:
+    """How long values are held before being read again, in milliseconds.
+
+    ``None`` disables refreshing, which a deployment asks for by saying so. A
+    backend that caches for itself is exempted separately, through
+    ``ConfigBackend.caching``, rather than by this module knowing which
+    platforms cache and when.
+    """
+    raw = env.get(REFRESH_ENV_VAR)
+    if raw is None:
+        return DEFAULT_REFRESH_INTERVAL_MS
+
+    try:
+        interval_ms = int(raw)
+    except ValueError:
+        logger.warning(
+            "config: %s is not a number (%r), holding values for the life of the process",
+            REFRESH_ENV_VAR,
+            raw,
+        )
+        return None
+
+    return interval_ms if interval_ms > 0 else None
+
+
 def _parsed_config_resolve_hook(token: Any, container: Any) -> bool:
     """Just-in-time factory registration for parsed config tokens.
 
     Called by the container when a token has no provider. If the token
     matches a pending parsed config entry, registers a FactoryProvider
     and returns ``True`` so the container retries resolution.
+
+    The model is validated once, when the class holding it is constructed,
+    and that class is a singleton: an injected model is a snapshot taken at
+    first construction and does not follow a refreshed namespace. A handler
+    that must see a rotated value calls ``await namespace.parse(Model)``,
+    which re-reads and re-validates on every call.
     """
     if not isinstance(token, str) or ":parsed:" not in token:
         return False
@@ -122,8 +274,7 @@ def _parsed_config_resolve_hook(token: Any, container: Any) -> bool:
             continue
 
         async def _factory(ns: Any, model: type = model_type) -> Any:
-            data = await ns.get_all()
-            return model.model_validate(data)  # type: ignore[attr-defined]
+            return await ns.parse(model)
 
         container.register(
             parsed_token,

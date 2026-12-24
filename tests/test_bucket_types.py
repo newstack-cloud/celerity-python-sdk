@@ -80,7 +80,7 @@ class TestGetObjectResult:
             etag="e",
             metadata={},
         )
-        result = GetObjectResult(body=body(), info=info)
+        result = GetObjectResult(body=body(), info=info, content_length=info.size)
         data = await result.read()
         assert data == b"hello world"
 
@@ -98,7 +98,7 @@ class TestGetObjectResult:
             etag="e",
             metadata={},
         )
-        result = GetObjectResult(body=body(), info=info)
+        result = GetObjectResult(body=body(), info=info, content_length=info.size)
         text = await result.read_text()
         assert text == "héllo"
 
@@ -144,15 +144,11 @@ class TestListObjectsOptions:
 class TestCopyObjectOptions:
     def test_defaults(self) -> None:
         opts = CopyObjectOptions()
-        assert opts.dest_bucket is None
         assert opts.metadata is None
         assert opts.content_type is None
 
     def test_with_values(self) -> None:
-        opts = CopyObjectOptions(
-            dest_bucket="other", metadata={"k": "v"}, content_type="text/plain"
-        )
-        assert opts.dest_bucket == "other"
+        opts = CopyObjectOptions(metadata={"k": "v"}, content_type="text/plain")
         assert opts.metadata == {"k": "v"}
         assert opts.content_type == "text/plain"
 

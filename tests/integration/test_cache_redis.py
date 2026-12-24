@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING
 
 import pytest
 from redis.asyncio import Redis
-from redis.asyncio.client import Pipeline
 
 from celerity.resources.cache.providers.redis.cache import RedisCache
 from celerity.resources.cache.types import SetOptions, SortedSetMember
@@ -263,13 +262,126 @@ class TestSortedSetIntegration:
 
 class TestTransactionIntegration:
     @pytest.mark.asyncio
-    async def test_pipeline_transaction(self, cache: RedisCache) -> None:
+    async def test_a_group_of_writes_is_applied_as_one(self, cache: RedisCache) -> None:
         await cache.set("tx-key", "0")
 
-        def build_pipeline(pipe: Pipeline[str]) -> list[str]:
-            pipe.set("test:tx-key", "1")
-            pipe.get("test:tx-key")
-            return ["tx-key"]
+        result = await cache.transaction(
+            lambda tx: tx.set("tx-key", "1").incr("tx-counter").expire("tx-key", 3600)
+        )
 
-        result = await cache.transaction(build_pipeline)
-        assert len(result.results) == 2
+        assert len(result.results) == 3
+        assert await cache.get("tx-key") == "1"
+        assert await cache.get("tx-counter") == "1"
+
+    @pytest.mark.asyncio
+    async def test_a_transaction_writes_where_the_prefix_says(
+        self, cache: RedisCache, redis_client: Redis[str]
+    ) -> None:
+        """The defect this is here for.
+
+        Queueing onto a raw pipeline made the caller responsible for the key
+        prefix, so a transaction that forgot it wrote into another application's
+        keys on a shared development cache.
+        """
+        await cache.transaction(lambda tx: tx.set("scoped", "value"))
+
+        assert await redis_client.get("test:scoped") == "value"
+        assert await redis_client.get("scoped") is None
+
+    @pytest.mark.asyncio
+    async def test_a_transaction_covers_every_structure(self, cache: RedisCache) -> None:
+        result = await cache.transaction(
+            lambda tx: (
+                tx.set("tx-str", "value")
+                .append("tx-str", "-more")
+                .hash_set("tx-hash", {"f": "1"})
+                .hash_incr("tx-hash", "n", 2)
+                .list_push("tx-list", ["a", "b"])
+                .list_trim("tx-list", 0, 0)
+                .set_add("tx-set", ["x"])
+                .sorted_set_add("tx-zset", [SortedSetMember(member="m", score=1.0)])
+                .sorted_set_incr("tx-zset", "m", 2.0)
+                .persist("tx-str")
+            )
+        )
+
+        assert len(result.results) == 10
+        assert await cache.get("tx-str") == "value-more"
+        assert await cache.hash_get_all("tx-hash") == {"f": "1", "n": "2"}
+        assert await cache.list_range("tx-list", 0, -1) == ["a"]
+        assert await cache.sorted_set_score("tx-zset", "m") == 3.0
+
+    @pytest.mark.asyncio
+    async def test_a_transaction_reports_a_write_it_could_not_make(self, cache: RedisCache) -> None:
+        """The group was applied and one member of it did nothing, which is not
+        the same as the group failing, so the answer is in the results."""
+        await cache.set("taken", "first")
+
+        result = await cache.transaction(
+            lambda tx: tx.set("taken", "second", SetOptions(if_not_exists=True))
+        )
+
+        assert len(result.results) == 1
+        assert not result.results[0]
+        assert await cache.get("taken") == "first"
+
+    @pytest.mark.asyncio
+    async def test_a_transaction_that_queues_nothing(self, cache: RedisCache) -> None:
+        result = await cache.transaction(lambda tx: None)
+
+        assert result.results == []
+
+
+class TestSortedSetTrimming:
+    """The three operations that were in the contract and not in this SDK."""
+
+    @pytest.mark.asyncio
+    async def test_members_in_a_score_band_are_counted_without_being_read(
+        self, cache: RedisCache
+    ) -> None:
+        await cache.sorted_set_add(
+            "counted",
+            [
+                SortedSetMember(member="a", score=1.0),
+                SortedSetMember(member="b", score=2.0),
+                SortedSetMember(member="c", score=3.0),
+            ],
+        )
+
+        assert await cache.sorted_set_count_by_score("counted", 2, 3) == 2
+        assert await cache.sorted_set_count_by_score("counted", "-inf", "+inf") == 3
+        assert await cache.sorted_set_count_by_score("counted", 10, "+inf") == 0
+
+    @pytest.mark.asyncio
+    async def test_members_are_removed_by_rank(self, cache: RedisCache) -> None:
+        await cache.sorted_set_add(
+            "by-rank",
+            [
+                SortedSetMember(member="a", score=1.0),
+                SortedSetMember(member="b", score=2.0),
+                SortedSetMember(member="c", score=3.0),
+            ],
+        )
+
+        removed = await cache.sorted_set_remove_by_rank("by-rank", 0, 0)
+
+        assert removed == 1
+        assert await cache.sorted_set_range("by-rank", 0, -1) == ["b", "c"]
+
+    @pytest.mark.asyncio
+    async def test_members_are_removed_by_score(self, cache: RedisCache) -> None:
+        """What keeps a rate limiter's window the size of the window rather than
+        the size of the traffic."""
+        await cache.sorted_set_add(
+            "window",
+            [
+                SortedSetMember(member="old", score=1.0),
+                SortedSetMember(member="older", score=2.0),
+                SortedSetMember(member="recent", score=99.0),
+            ],
+        )
+
+        removed = await cache.sorted_set_remove_by_score("window", "-inf", 50)
+
+        assert removed == 2
+        assert await cache.sorted_set_range("window", 0, -1) == ["recent"]
